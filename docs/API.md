@@ -154,13 +154,17 @@ Abstract base: `virtual void ProcessPacket(const char* data, int size, const IpE
 
 ### TCP (`ip/TcpSocket.h`)
 - `TcpTransmitSocket(const IpEndpointName& remote)` — `Send(data, size)` (length-prefixed; `TCP_NODELAY` on).
+  `const char* TrySend(data, size)` is the non-throwing form: `nullptr` on success, else a
+  static error string (e.g. the peer disconnected). A failed send may leave a partial frame,
+  so the socket is then marked broken and every later send fails; reconnect with a new socket.
 - `TcpListeningReceiveSocket(local, PacketListener*, uint32_t maxFrameSize = 65536)` —
   `Run()`, `Break()`, `AsynchronousBreak()`, `IpEndpointName LocalEndpointFor(requested)`.
   Accepts multiple clients, each deframed independently.
 - **Errors** (UDP and TCP): socket failures (create/bind/connect/send/`select`) throw
   `std::runtime_error`. With exceptions disabled they go to the `OSCTAP_THROW` fatal
-  handler instead (default `std::abort()`), so on such a build a busy port or a TCP
-  peer that disconnects mid-`Send()` is fatal; there is no non-throwing socket API yet.
+  handler instead (default `std::abort()`), so on such a build a busy port is fatal.
+  Sending over TCP is the exception: use `TrySend()`, which never throws. Non-throwing
+  setup (`TryBind` and friends) is not provided yet; see ROADMAP.
 
 ---
 

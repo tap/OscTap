@@ -1,17 +1,20 @@
 /*
     OscTap no-exceptions test: the whole library, sockets included (POSIX).
 
-    Built with -fno-exceptions (see CMake option OSCTAP_FREESTANDING and the
-    `freestanding` CI job). OscFreestandingTest covers the parse/serialize core
-    in the freestanding profile; this test covers everything else under
-    -fno-exceptions -- it includes every public header, so the socket backends
-    and listeners must compile without exceptions, and it checks the behaviour
-    that makes such a build usable on a network:
+    Built with -fno-exceptions -fno-rtti (see CMake option OSCTAP_FREESTANDING
+    and the `freestanding` CI job). OscFreestandingTest covers the
+    parse/serialize core in the freestanding profile; this test covers
+    everything else -- it includes every public header, so the socket backends
+    and listeners must compile without exceptions or RTTI, and it checks the
+    behaviour that makes such a build usable on a network:
 
       * OscPacketListener::ProcessPacket drops a malformed packet (via the
         non-throwing TryValidatePacket gate) instead of reaching OSCTAP_THROW's
         fatal handler -- so one bad datagram cannot abort the process;
-      * the same holds end to end through real UDP and TCP loopback sockets.
+      * the same holds end to end through real UDP and TCP loopback sockets;
+      * MessageMappingOscPacketListener dispatches without RTTI;
+      * TcpTransmitSocket::TrySend reports a disconnected peer as an error
+        instead of aborting, and refuses further sends on the broken stream.
 
     OSCTAP_FATAL_HANDLER is routed to TestFatal() below. A fatal error while the
     main thread is setting up or using a socket means the environment forbids
@@ -165,6 +168,32 @@ namespace {
         CHECK(listener.count.load() == 4 && listener.sum.load() == 137);
     }
 
+    // --- MessageMappingOscPacketListener: CRTP dispatch without RTTI -----------
+    class Mapper : public osctap::MessageMappingOscPacketListener<Mapper> {
+      public:
+        int hits = 0;
+        Mapper() { RegisterMessageFunction("/mapped", &Mapper::OnMapped); }
+
+      private:
+        void OnMapped(const osctap::ReceivedMessage&, const osctap::IpEndpointName&) { ++hits; }
+    };
+
+    void TestMessageMapping() {
+        Mapper mapper;
+        char   buf[64];
+        {
+            osctap::OutboundPacketStream p(buf, sizeof(buf));
+            p << osctap::BeginMessage("/mapped") << osctap::EndMessage();
+            mapper.ProcessPacket(p.Data(), (int)p.Size(), kAnyEndpoint);
+        }
+        {
+            osctap::OutboundPacketStream p(buf, sizeof(buf));
+            p << osctap::BeginMessage("/unmapped") << osctap::EndMessage();
+            mapper.ProcessPacket(p.Data(), (int)p.Size(), kAnyEndpoint);
+        }
+        CHECK(mapper.hits == 1);
+    }
+
     bool WaitForCount(const CountingListener& listener, int n) {
         for (int i = 0; i < 500 && listener.count.load() < n; ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -235,14 +264,51 @@ namespace {
         CHECK(listener.count.load() == 1 && listener.sum.load() == 43);
     }
 
+    // --- TCP TrySend: a peer that goes away is an error, not a fatal abort ------
+    void TestTcpTrySendAfterPeerCloses() {
+        CountingListener             listener;
+        char                         buf[64];
+        osctap::OutboundPacketStream p(buf, sizeof(buf));
+        p << osctap::BeginMessage("/try") << (int32_t)1 << osctap::EndMessage();
+
+        t_inSocketSetup  = true;
+        auto*     server = new osctap::TcpListeningReceiveSocket(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener);
+        const int port   = server->LocalEndpointFor(osctap::IpEndpointName(127, 0, 0, 1, 0)).port;
+        osctap::TcpTransmitSocket client(osctap::IpEndpointName(127, 0, 0, 1, port));
+        t_inSocketSetup = false;
+
+        std::thread runner([&] { server->Run(); });
+        CHECK(client.TrySend(p.Data(), p.Size()) == nullptr);
+        CHECK(WaitForCount(listener, 1));
+        server->AsynchronousBreak();
+        runner.join();
+        delete server; // closes the accepted connection: the peer is gone
+
+        // The first send after the peer closed may still be buffered by the kernel;
+        // a later one fails (RST / EPIPE). MSG_NOSIGNAL keeps SIGPIPE away.
+        const char* err = nullptr;
+        for (int i = 0; i < 200 && err == nullptr; ++i) {
+            err = client.TrySend(p.Data(), p.Size());
+            if (err == nullptr)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(err != nullptr);
+
+        // The stream may now hold a partial frame: every later send is refused.
+        CHECK(client.TrySend(p.Data(), p.Size()) != nullptr);
+    }
+
 } // namespace
 
 int main() {
     TestListenerGate();
     TestUdpLoopback();
     TestTcpLoopback();
+    TestMessageMapping();
+    TestTcpTrySendAfterPeerCloses();
 
     if (failures == 0)
-        std::printf("OscNoExceptionsTest: OK (malformed packets dropped directly, over UDP and over TCP)\n");
+        std::printf("OscNoExceptionsTest: OK (malformed packets dropped directly and over UDP/TCP; "
+                    "RTTI-free mapping; TrySend survives a closed peer)\n");
     return failures == 0 ? 0 : 1;
 }

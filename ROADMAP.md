@@ -171,9 +171,20 @@ See [Sanitizer strategy](#sanitizer-strategy) for scope and rationale.
       their errors through `OSCTAP_THROW` too, and `OscPacketListener::ProcessPacket`
       gates on `TryValidatePacket()` when exceptions are off, so a malformed datagram
       is dropped rather than aborting the process. `OscNoExceptionsTest` (in the
-      `freestanding` job) checks this directly and over UDP/TCP loopback. *Still open:*
-      a non-throwing socket API (today a bind or TCP send failure is fatal on such a
-      build), and `-fno-rtti` for `MessageMappingOscPacketListener` (`dynamic_cast`).
+      `freestanding` job) checks this directly and over UDP/TCP loopback, and builds
+      with `-fno-rtti` too (`MessageMappingOscPacketListener` dispatches via
+      `static_cast`). `TcpTransmitSocket::TrySend()` reports a disconnected peer as
+      an error string instead of throwing, so the routine runtime failure is
+      recoverable on any build.
+- [ ] **Non-throwing socket setup** — *deferred until a no-exceptions user needs the
+      POSIX/win32 backends* (the current no-exceptions targets don't: the Pico uses
+      lwIP, Android sends from the JVM). Today, on a `-fno-exceptions` build, a socket
+      creation / bind / connect / multicast-join failure is fatal. Intended shape,
+      matching `TryValidatePacket`/`TrySend`: `const char*`-returning `TryOpen` /
+      `TryBind` / `TryConnect` / `TryJoinMulticastGroup` (`nullptr` == success), with
+      the existing throwing constructors and methods delegating to them so there is
+      one source of truth and the oscpack-compatible API is unchanged. Needs
+      two-phase construction, since the UDP socket currently opens in its constructor.
 - [x] **aarch64 (Raspberry Pi 5) CI under QEMU** — *landed.* The `aarch64-qemu` CI
       job cross-compiles the suite with `aarch64-linux-gnu-g++` and runs it under
       `qemu-user` (via `CMAKE_CROSSCOMPILING_EMULATOR`), proving the Pi-5-class build
