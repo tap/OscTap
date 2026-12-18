@@ -85,6 +85,22 @@ namespace tap::osc {
 
       public:
         void ProcessPacket(const char* data, int size, const IpEndpointName& remoteEndpoint) override {
+#if !OSCTAP_HAS_EXCEPTIONS
+            // With exceptions disabled a malformed packet would hit OSCTAP_THROW's
+            // fatal handler (abort) while being parsed below -- so one bad datagram
+            // from any sender could take the process down. Validate the whole packet
+            // first, with the non-throwing gate, and drop it if it is malformed. The
+            // same nesting bound is applied, so a bundle nested deeper than
+            // MaxBundleNestingDepth() is dropped whole here (the throwing build
+            // instead dispatches its outer levels and ignores the deeper ones).
+            //
+            // This covers the packet's structure only. Handlers must still not use
+            // the checked accessors (AsFloat(), operator>>, ...) on arguments whose
+            // types they have not checked: a type mismatch from the sender also
+            // aborts on a no-exceptions build. Test with IsFloat() etc. first.
+            if (TryValidatePacket(data, size, maxBundleNestingDepth_) != nullptr)
+                return;
+#endif
             tap::osc::ReceivedPacket p(data, size);
             if (p.IsBundle())
                 ProcessBundle(ReceivedBundle(p), remoteEndpoint);

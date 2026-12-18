@@ -60,6 +60,7 @@
 #include "osctap/ip/AbstractUdpSocket.h"
 #include "osctap/ip/PacketListener.h"
 #include "osctap/ip/TimerListener.h"
+#include "osctap/osc/OscConfig.h" // OSCTAP_THROW
 
 namespace tap::osc {
 
@@ -96,7 +97,7 @@ namespace tap::osc {
                 , isConnected_(false)
                 , socket_(-1) {
                 if ((socket_ = socket(AF_INET, SOCK_DGRAM, 0)) == -1) {
-                    throw std::runtime_error("unable to create udp socket\n");
+                    OSCTAP_THROW(std::runtime_error("unable to create udp socket\n"));
                 }
 
 #ifdef SO_NOSIGPIPE
@@ -138,7 +139,7 @@ namespace tap::osc {
                 mreq.imr_multiaddr.s_addr = htonl(multicastGroup.address);
                 mreq.imr_interface.s_addr = INADDR_ANY; // default interface
                 if (setsockopt(socket_, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0)
-                    throw std::runtime_error("unable to join multicast group\n");
+                    OSCTAP_THROW(std::runtime_error("unable to join multicast group\n"));
             }
 
             void LeaveMulticastGroup(const IpEndpointName& multicastGroup) {
@@ -147,7 +148,7 @@ namespace tap::osc {
                 mreq.imr_multiaddr.s_addr = htonl(multicastGroup.address);
                 mreq.imr_interface.s_addr = INADDR_ANY;
                 if (setsockopt(socket_, IPPROTO_IP, IP_DROP_MEMBERSHIP, &mreq, sizeof(mreq)) < 0)
-                    throw std::runtime_error("unable to leave multicast group\n");
+                    OSCTAP_THROW(std::runtime_error("unable to leave multicast group\n"));
             }
 
             IpEndpointName LocalEndpointFor(const IpEndpointName& remoteEndpoint) const {
@@ -159,7 +160,7 @@ namespace tap::osc {
                 SockaddrFromIpEndpointName(connectSockAddr, remoteEndpoint);
 
                 if (connect(socket_, (struct sockaddr*)&connectSockAddr, sizeof(connectSockAddr)) < 0) {
-                    throw std::runtime_error("unable to connect udp socket\n");
+                    OSCTAP_THROW(std::runtime_error("unable to connect udp socket\n"));
                 }
 
                 // get the address
@@ -168,14 +169,14 @@ namespace tap::osc {
                 std::memset((char*)&sockAddr, 0, sizeof(sockAddr));
                 socklen_t length = sizeof(sockAddr);
                 if (getsockname(socket_, (struct sockaddr*)&sockAddr, &length) < 0) {
-                    throw std::runtime_error("unable to getsockname\n");
+                    OSCTAP_THROW(std::runtime_error("unable to getsockname\n"));
                 }
 
                 if (isConnected_) {
                     // reconnect to the connected address
 
                     if (connect(socket_, (struct sockaddr*)&connectedAddr_, sizeof(connectedAddr_)) < 0) {
-                        throw std::runtime_error("unable to connect udp socket\n");
+                        OSCTAP_THROW(std::runtime_error("unable to connect udp socket\n"));
                     }
                 }
                 else {
@@ -188,7 +189,7 @@ namespace tap::osc {
                     int connectResult =
                         connect(socket_, (struct sockaddr*)&unconnectSockAddr, sizeof(unconnectSockAddr));
                     if (connectResult < 0 && errno != EAFNOSUPPORT) {
-                        throw std::runtime_error("unable to un-connect udp socket\n");
+                        OSCTAP_THROW(std::runtime_error("unable to un-connect udp socket\n"));
                     }
                 }
 
@@ -199,7 +200,7 @@ namespace tap::osc {
                 SockaddrFromIpEndpointName(connectedAddr_, remoteEndpoint);
 
                 if (connect(socket_, (struct sockaddr*)&connectedAddr_, sizeof(connectedAddr_)) < 0) {
-                    throw std::runtime_error("unable to connect udp socket\n");
+                    OSCTAP_THROW(std::runtime_error("unable to connect udp socket\n"));
                 }
                 sockaddr_in local_sock;
                 socklen_t   len = sizeof(local_sock);
@@ -230,7 +231,7 @@ namespace tap::osc {
                 SockaddrFromIpEndpointName(bindSockAddr, localEndpoint);
 
                 if (::bind(socket_, (struct sockaddr*)&bindSockAddr, sizeof(bindSockAddr)) < 0) {
-                    throw std::runtime_error("unable to bind udp socket\n");
+                    OSCTAP_THROW(std::runtime_error("unable to bind udp socket\n"));
                 }
 
                 isBound_ = true;
@@ -298,7 +299,7 @@ namespace tap::osc {
           public:
             SocketReceiveMultiplexerImplementation() {
                 if (pipe(breakPipe_) != 0)
-                    throw std::runtime_error("creation of asynchronous break pipes failed\n");
+                    OSCTAP_THROW(std::runtime_error("creation of asynchronous break pipes failed\n"));
             }
 
             ~SocketReceiveMultiplexerImplementation() {
@@ -352,9 +353,8 @@ namespace tap::osc {
                     std::atomic_bool& flag;
                     ~ClearBreakOnExit() { flag = false; }
                 } clearBreakOnExit{break_};
-                char* data = 0;
 
-                try {
+                {
                     // configure the master fd_set for select()
 
                     fd_set masterfds, tempfds;
@@ -383,8 +383,11 @@ namespace tap::osc {
                     std::sort(timerQueue_.begin(), timerQueue_.end(), CompareScheduledTimerCalls);
 
                     const int MAX_BUFFER_SIZE = 4098;
-                    data                      = new char[MAX_BUFFER_SIZE];
-                    IpEndpointName remoteEndpoint;
+                    // Owned by RAII (not new[]/delete[] + catch(...)), so the loop
+                    // needs no try/catch and builds under -fno-exceptions.
+                    std::vector<char> buffer(MAX_BUFFER_SIZE);
+                    char*             data = buffer.data();
+                    IpEndpointName    remoteEndpoint;
 
                     struct timeval timeout;
 
@@ -416,7 +419,7 @@ namespace tap::osc {
                                 continue;
                             }
                             else {
-                                throw std::runtime_error("select failed\n");
+                                OSCTAP_THROW(std::runtime_error("select failed\n"));
                             }
                         }
 
@@ -456,13 +459,6 @@ namespace tap::osc {
                         if (resort)
                             std::sort(timerQueue_.begin(), timerQueue_.end(), CompareScheduledTimerCalls);
                     }
-
-                    delete[] data;
-                }
-                catch (...) {
-                    if (data)
-                        delete[] data;
-                    throw;
                 }
             }
 

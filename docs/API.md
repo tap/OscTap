@@ -108,6 +108,10 @@ calls your `ProcessMessage`.
 - `virtual void ProcessMessage(const ReceivedMessage&, const IpEndpointName&)` — override this.
 - `virtual void ProcessBundle(...)` — override to handle time tags.
 - `void SetMaxBundleNestingDepth(unsigned)` (default 64).
+- With exceptions disabled, `ProcessPacket` first runs `TryValidatePacket()` (with the
+  same nesting bound) and silently drops a malformed packet instead of aborting. That
+  covers structure only: in `ProcessMessage`, test argument types (`IsFloat()`, …)
+  before using checked accessors, since a type mismatch still reaches the fatal handler.
 
 ## Pretty-printing — `osc/OscPrintReceivedElements.h`
 `std::ostream& operator<<(std::ostream&, const ReceivedPacket& | ReceivedMessage&
@@ -153,6 +157,10 @@ Abstract base: `virtual void ProcessPacket(const char* data, int size, const IpE
 - `TcpListeningReceiveSocket(local, PacketListener*, uint32_t maxFrameSize = 65536)` —
   `Run()`, `Break()`, `AsynchronousBreak()`, `IpEndpointName LocalEndpointFor(requested)`.
   Accepts multiple clients, each deframed independently.
+- **Errors** (UDP and TCP): socket failures (create/bind/connect/send/`select`) throw
+  `std::runtime_error`. With exceptions disabled they go to the `OSCTAP_THROW` fatal
+  handler instead (default `std::abort()`), so on such a build a busy port or a TCP
+  peer that disconnects mid-`Send()` is fatal; there is no non-throwing socket API yet.
 
 ---
 

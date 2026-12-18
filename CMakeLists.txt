@@ -11,7 +11,7 @@ enable_testing()
 set(OSCPACK_BUILD_EXAMPLES ON CACHE BOOL "Should we build examples")
 set(OSCTAP_RTSAN OFF CACHE BOOL "Build the realtime-safety test under RealtimeSanitizer + function-effect analysis (requires Clang >= 20)")
 set(OSCTAP_TSAN OFF CACHE BOOL "Build the concurrency test under ThreadSanitizer (POSIX; GCC/Clang)")
-set(OSCTAP_FREESTANDING OFF CACHE BOOL "Build the freestanding/embedded-profile smoke test with exceptions and RTTI disabled (Phase 2 'Reach')")
+set(OSCTAP_FREESTANDING OFF CACHE BOOL "Build the freestanding/embedded-profile smoke test with exceptions and RTTI disabled, and the whole-library -fno-exceptions test (Phase 2 'Reach')")
 
 set(CMAKE_INCLUDE_CURRENT_DIR 1)
 set(CMAKE_POSITION_INDEPENDENT_CODE 1)
@@ -166,6 +166,21 @@ if(OSCTAP_FREESTANDING)
     target_compile_options(OscFreestandingTest PRIVATE -fno-exceptions -fno-rtti)
   endif()
   add_test(NAME OscFreestandingTest COMMAND OscFreestandingTest)
+
+  # The rest of the library under -fno-exceptions: every public header (socket
+  # backends and listeners included) must compile, and OscPacketListener must
+  # drop malformed packets -- directly and over real UDP/TCP loopback -- rather
+  # than reach OSCTAP_THROW's fatal handler. Hosted (no OSCTAP_FREESTANDING) and
+  # RTTI left on (MessageMappingOscPacketListener uses dynamic_cast). POSIX-only,
+  # like the other socket tests; exit code 77 = loopback networking unavailable.
+  if(NOT WIN32)
+    find_package(Threads REQUIRED)
+    add_executable(OscNoExceptionsTest tests/OscNoExceptionsTest.cpp)
+    target_link_libraries(OscNoExceptionsTest oscpack Threads::Threads)
+    target_compile_options(OscNoExceptionsTest PRIVATE -fno-exceptions)
+    add_test(NAME OscNoExceptionsTest COMMAND OscNoExceptionsTest)
+    set_tests_properties(OscNoExceptionsTest PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
 endif()
 
 # Integration demos (Pi 5 <-> Pico 2W <-> Android tutorial). Real, runnable OSC

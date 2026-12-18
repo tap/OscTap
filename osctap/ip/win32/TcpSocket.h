@@ -37,6 +37,7 @@
 #include "osctap/ip/IpEndpointName.h" // complete type before the helpers below use it
 #include "osctap/ip/PacketListener.h"
 #include "osctap/ip/win32/UdpSocket.h"
+#include "osctap/osc/OscConfig.h" // OSCTAP_THROW
 #include "osctap/osc/OscStreamFraming.h"
 
 namespace tap::osc {
@@ -59,7 +60,7 @@ namespace tap::osc {
 
                 socket_ = ::socket(AF_INET, SOCK_STREAM, 0);
                 if (socket_ == INVALID_SOCKET)
-                    throw std::runtime_error("unable to create tcp socket\n");
+                    OSCTAP_THROW(std::runtime_error("unable to create tcp socket\n"));
 
                 int one = 1;
                 setsockopt(socket_, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof(one));
@@ -69,7 +70,7 @@ namespace tap::osc {
                 if (::connect(socket_, (struct sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
                     closesocket(socket_);
                     socket_ = INVALID_SOCKET;
-                    throw std::runtime_error("unable to connect tcp socket\n");
+                    OSCTAP_THROW(std::runtime_error("unable to connect tcp socket\n"));
                 }
             }
 
@@ -96,7 +97,7 @@ namespace tap::osc {
                 while (sent < n) {
                     int r = ::send(socket_, p + sent, (int)(n - sent), 0);
                     if (r == SOCKET_ERROR)
-                        throw std::runtime_error("tcp send failed\n");
+                        OSCTAP_THROW(std::runtime_error("tcp send failed\n"));
                     sent += (std::size_t)r;
                 }
             }
@@ -124,7 +125,7 @@ namespace tap::osc {
                 listenSocket_ = ::socket(AF_INET, SOCK_STREAM, 0);
                 if (listenSocket_ == INVALID_SOCKET) {
                     closesocket(breakSocket_);
-                    throw std::runtime_error("unable to create tcp socket\n");
+                    OSCTAP_THROW(std::runtime_error("unable to create tcp socket\n"));
                 }
 
                 int reuse = 1;
@@ -134,11 +135,11 @@ namespace tap::osc {
                 SockaddrFromIpEndpointName(addr, localEndpoint);
                 if (::bind(listenSocket_, (struct sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
                     Cleanup();
-                    throw std::runtime_error("unable to bind tcp socket\n");
+                    OSCTAP_THROW(std::runtime_error("unable to bind tcp socket\n"));
                 }
                 if (::listen(listenSocket_, SOMAXCONN) == SOCKET_ERROR) {
                     Cleanup();
-                    throw std::runtime_error("unable to listen on tcp socket\n");
+                    OSCTAP_THROW(std::runtime_error("unable to listen on tcp socket\n"));
                 }
             }
 
@@ -177,7 +178,7 @@ namespace tap::osc {
                     if (select(0, &readfds, 0, 0, 0) == SOCKET_ERROR) {
                         if (break_)
                             break;
-                        throw std::runtime_error("select failed\n");
+                        OSCTAP_THROW(std::runtime_error("select failed\n"));
                     }
 
                     if (FD_ISSET(breakSocket_, &readfds)) {
@@ -218,7 +219,7 @@ namespace tap::osc {
                 // select() loop (the Winsock analogue of the posix self-pipe).
                 breakSocket_ = ::socket(AF_INET, SOCK_DGRAM, 0);
                 if (breakSocket_ == INVALID_SOCKET)
-                    throw std::runtime_error("creation of asynchronous break socket failed\n");
+                    OSCTAP_THROW(std::runtime_error("creation of asynchronous break socket failed\n"));
 
                 struct sockaddr_in addr;
                 std::memset(&addr, 0, sizeof(addr));
@@ -235,7 +236,7 @@ namespace tap::osc {
                     || connect(breakSocket_, (struct sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
                     closesocket(breakSocket_);
                     breakSocket_ = INVALID_SOCKET;
-                    throw std::runtime_error("setup of asynchronous break socket failed\n");
+                    OSCTAP_THROW(std::runtime_error("setup of asynchronous break socket failed\n"));
                 }
             }
 
