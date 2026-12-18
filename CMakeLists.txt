@@ -170,14 +170,14 @@ if(OSCTAP_FREESTANDING)
   # The rest of the library under -fno-exceptions: every public header (socket
   # backends and listeners included) must compile, and OscPacketListener must
   # drop malformed packets -- directly and over real UDP/TCP loopback -- rather
-  # than reach OSCTAP_THROW's fatal handler. Hosted (no OSCTAP_FREESTANDING) and
-  # RTTI left on (MessageMappingOscPacketListener uses dynamic_cast). POSIX-only,
-  # like the other socket tests; exit code 77 = loopback networking unavailable.
+  # than reach OSCTAP_THROW's fatal handler. Hosted (no OSCTAP_FREESTANDING), and
+  # RTTI is off too. POSIX-only, like the other socket tests; exit code 77 =
+  # loopback networking unavailable.
   if(NOT WIN32)
     find_package(Threads REQUIRED)
     add_executable(OscNoExceptionsTest tests/OscNoExceptionsTest.cpp)
     target_link_libraries(OscNoExceptionsTest oscpack Threads::Threads)
-    target_compile_options(OscNoExceptionsTest PRIVATE -fno-exceptions)
+    target_compile_options(OscNoExceptionsTest PRIVATE -fno-exceptions -fno-rtti)
     add_test(NAME OscNoExceptionsTest COMMAND OscNoExceptionsTest)
     set_tests_properties(OscNoExceptionsTest PROPERTIES SKIP_RETURN_CODE 77)
   endif()

@@ -82,27 +82,49 @@ namespace tap::osc {
             TcpTransmitSocket(const TcpTransmitSocket&)            = delete;
             TcpTransmitSocket& operator=(const TcpTransmitSocket&) = delete;
 
-            void Send(const char* data, std::size_t size) {
+            // Send one complete OSC packet, length-prefixed. Blocks until fully written.
+            // Returns nullptr on success, else a static error string -- never throws, so a
+            // peer that disconnects is an ordinary, recoverable result (also on a
+            // -fno-exceptions build, where Send() would hit the fatal handler).
+            //
+            // A failed send may have written part of a frame, which desynchronizes the
+            // stream's framing for good: the socket is then marked broken and every later
+            // TrySend()/Send() fails at once. Reconnect with a new TcpTransmitSocket.
+            const char* TrySend(const char* data, std::size_t size) {
+                if (broken_)
+                    return "tcp connection broken by an earlier send failure";
                 char header[OSC_STREAM_FRAME_HEADER_SIZE];
                 WriteOscStreamFrameHeader(header, (uint32_t)size);
-                SendAll(header, OSC_STREAM_FRAME_HEADER_SIZE);
-                SendAll(data, size);
+                if (!SendAll(header, OSC_STREAM_FRAME_HEADER_SIZE) || !SendAll(data, size)) {
+                    broken_ = true;
+                    return "tcp send failed";
+                }
+                return nullptr;
+            }
+
+            // Throwing form of TrySend(): throws std::runtime_error on failure (or, with
+            // exceptions disabled, reaches OSCTAP_THROW's fatal handler).
+            void Send(const char* data, std::size_t size) {
+                if (const char* err = TrySend(data, size))
+                    OSCTAP_THROW(std::runtime_error(err));
             }
 
             SOCKET Socket() const { return socket_; }
 
           private:
-            void SendAll(const char* p, std::size_t n) {
+            bool SendAll(const char* p, std::size_t n) {
                 std::size_t sent = 0;
                 while (sent < n) {
                     int r = ::send(socket_, p + sent, (int)(n - sent), 0);
                     if (r == SOCKET_ERROR)
-                        OSCTAP_THROW(std::runtime_error("tcp send failed\n"));
+                        return false;
                     sent += (std::size_t)r;
                 }
+                return true;
             }
 
             SOCKET socket_ = INVALID_SOCKET;
+            bool   broken_ = false;
         };
 
         class TcpListeningReceiveSocket {

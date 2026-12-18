@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -123,6 +124,35 @@ int main() {
 
     if (!sent)
         return 0; // skipped: send path unavailable in this environment
+
+    // Send() after the peer has gone: built on TrySend(), it must still report the
+    // failure by throwing std::runtime_error (the kernel may buffer the first send).
+    {
+        RecordingListener lonely;
+        auto*             srv = new osctap::TcpListeningReceiveSocket(osctap::IpEndpointName(127, 0, 0, 1, 0), &lonely);
+        const int         prt = srv->LocalEndpointFor(osctap::IpEndpointName(127, 0, 0, 1, 0)).port;
+        auto*             cli = new osctap::TcpTransmitSocket(osctap::IpEndpointName(127, 0, 0, 1, prt));
+        std::thread       t([&] { srv->Run(); });
+        srv->AsynchronousBreak();
+        t.join();
+        delete srv; // the peer is gone (accepted or not, its connection is closed/reset)
+
+        char                         buf[64];
+        osctap::OutboundPacketStream p(buf, sizeof(buf));
+        p << osctap::BeginMessage("/gone") << osctap::EndMessage();
+        bool threw = false;
+        for (int i = 0; i < 200 && !threw; ++i) {
+            try {
+                cli->Send(p.Data(), p.Size());
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            catch (const std::runtime_error&) {
+                threw = true;
+            }
+        }
+        CHECK(threw);
+        delete cli;
+    }
 
     CHECK(listener.count.load() == 4);
     if (listener.addresses.size() == 4) {

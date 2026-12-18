@@ -40,7 +40,7 @@ through a single build seam (`osc/OscConfig.h`):
 That combination is exactly what the `freestanding` CI job and
 `tests/OscFreestandingTest.cpp` build and run on every push, so the core is kept
 embedded-buildable. The same job also builds `tests/OscNoExceptionsTest.cpp`: the
-whole library, socket backends included, under `-fno-exceptions` (hosted, RTTI on).
+whole library, socket backends included, under `-fno-exceptions -fno-rtti` (hosted).
 
 ### Handling validation when exceptions are off
 

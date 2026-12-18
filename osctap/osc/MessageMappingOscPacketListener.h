@@ -39,6 +39,7 @@
 
 #include <cstring>
 #include <map>
+#include <type_traits>
 
 #include "osctap/osc/OscPacketListener.h"
 
@@ -55,9 +56,13 @@ namespace tap::osc {
         }
 
         virtual void ProcessMessage(const tap::osc::ReceivedMessage& m, const IpEndpointName& remoteEndpoint) {
+            // CRTP: T derives from this class, so a static_cast is exact -- and,
+            // unlike the former dynamic_cast, needs no RTTI (builds with -fno-rtti).
+            static_assert(std::is_base_of<MessageMappingOscPacketListener<T>, T>::value,
+                          "T must derive from MessageMappingOscPacketListener<T>");
             typename function_map_type::iterator i = functions_.find(m.AddressPattern());
             if (i != functions_.end())
-                (dynamic_cast<T*>(this)->*(i->second))(m, remoteEndpoint);
+                (static_cast<T*>(this)->*(i->second))(m, remoteEndpoint);
         }
 
       private:

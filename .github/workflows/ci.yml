@@ -142,7 +142,7 @@ jobs:
         run: cmake --build build-freestanding --target OscFreestandingTest OscNoExceptionsTest
 
       # OscNoExceptionsTest: the whole library (sockets, listeners) under
-      # -fno-exceptions, incl. malformed packets being dropped, not aborting.
+      # -fno-exceptions -fno-rtti, incl. malformed packets being dropped, not aborting.
       - name: Run freestanding smoke test + no-exceptions test
         run: ctest --test-dir build-freestanding -R "OscFreestandingTest|OscNoExceptionsTest" --output-on-failure
 
