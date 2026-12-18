@@ -167,6 +167,13 @@ See [Sanitizer strategy](#sanitizer-strategy) for scope and rationale.
       validators — and guarded by `OscValidateTest` (differential vs. the throwing
       path) plus a freestanding-build check that malformed input returns instead of
       aborting.
+      **Whole library builds with `-fno-exceptions`**: the socket backends route
+      their errors through `OSCTAP_THROW` too, and `OscPacketListener::ProcessPacket`
+      gates on `TryValidatePacket()` when exceptions are off, so a malformed datagram
+      is dropped rather than aborting the process. `OscNoExceptionsTest` (in the
+      `freestanding` job) checks this directly and over UDP/TCP loopback. *Still open:*
+      a non-throwing socket API (today a bind or TCP send failure is fatal on such a
+      build), and `-fno-rtti` for `MessageMappingOscPacketListener` (`dynamic_cast`).
 - [x] **aarch64 (Raspberry Pi 5) CI under QEMU** — *landed.* The `aarch64-qemu` CI
       job cross-compiles the suite with `aarch64-linux-gnu-g++` and runs it under
       `qemu-user` (via `CMAKE_CROSSCOMPILING_EMULATOR`), proving the Pi-5-class build

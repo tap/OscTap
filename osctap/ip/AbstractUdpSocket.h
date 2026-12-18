@@ -92,7 +92,9 @@ namespace tap::osc {
             using implementation_t = typename Impl_T::udp_socket_t;
 
             // Ctor throws std::runtime_error if there's a problem
-            // initializing the socket.
+            // initializing the socket. With exceptions disabled every socket
+            // error (here and in the posix/win32 backends) goes to OSCTAP_THROW's
+            // fatal handler instead -- by default std::abort(); see OscConfig.h.
             UdpSocket() = default;
 
             int LocalPort() const { return impl_.LocalPort(); }

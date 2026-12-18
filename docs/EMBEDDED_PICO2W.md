@@ -39,7 +39,8 @@ through a single build seam (`osc/OscConfig.h`):
 
 That combination is exactly what the `freestanding` CI job and
 `tests/OscFreestandingTest.cpp` build and run on every push, so the core is kept
-embedded-buildable.
+embedded-buildable. The same job also builds `tests/OscNoExceptionsTest.cpp`: the
+whole library, socket backends included, under `-fno-exceptions` (hosted, RTTI on).
 
 ### Handling validation when exceptions are off
 
@@ -81,6 +82,11 @@ Pick the model that matches your threat surface:
        // ... read m ...
    } // else: drop the datagram
    ```
+
+   If you dispatch through an `OscPacketListener`, it already does this for you on a
+   no-exceptions build: `ProcessPacket` drops packets that fail `TryValidatePacket()`.
+   Your `ProcessMessage` should still check argument types (`IsInt32()` …) before
+   using checked accessors, because a sender's type mismatch is also fatal.
 
 Either way, **validation runs in the lwIP receive callback, off any audio/render
 thread** — consistent with OscTap's realtime contract (validation may throw and

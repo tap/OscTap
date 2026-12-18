@@ -37,6 +37,7 @@
 #include "osctap/ip/IpEndpointName.h" // complete type before the helpers below use it
 #include "osctap/ip/PacketListener.h"
 #include "osctap/ip/posix/UdpSocket.h"
+#include "osctap/osc/OscConfig.h" // OSCTAP_THROW
 #include "osctap/osc/OscStreamFraming.h"
 
 namespace tap::osc {
@@ -55,7 +56,7 @@ namespace tap::osc {
             explicit TcpTransmitSocket(const IpEndpointName& remoteEndpoint) {
                 socket_ = ::socket(AF_INET, SOCK_STREAM, 0);
                 if (socket_ == -1)
-                    throw std::runtime_error("unable to create tcp socket\n");
+                    OSCTAP_THROW(std::runtime_error("unable to create tcp socket\n"));
 
 #ifdef SO_NOSIGPIPE
                 int noSigpipe = 1; // macOS / BSD: suppress SIGPIPE on send to a closed peer
@@ -69,7 +70,7 @@ namespace tap::osc {
                 if (::connect(socket_, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
                     ::close(socket_);
                     socket_ = -1;
-                    throw std::runtime_error("unable to connect tcp socket\n");
+                    OSCTAP_THROW(std::runtime_error("unable to connect tcp socket\n"));
                 }
             }
 
@@ -104,7 +105,7 @@ namespace tap::osc {
                     if (r < 0) {
                         if (errno == EINTR)
                             continue;
-                        throw std::runtime_error("tcp send failed\n");
+                        OSCTAP_THROW(std::runtime_error("tcp send failed\n"));
                     }
                     sent += (std::size_t)r;
                 }
@@ -138,13 +139,13 @@ namespace tap::osc {
                 : listener_(listener)
                 , maxFrameSize_(maxFrameSize) {
                 if (pipe(breakPipe_) != 0)
-                    throw std::runtime_error("creation of asynchronous break pipes failed\n");
+                    OSCTAP_THROW(std::runtime_error("creation of asynchronous break pipes failed\n"));
 
                 listenSocket_ = ::socket(AF_INET, SOCK_STREAM, 0);
                 if (listenSocket_ == -1) {
                     close(breakPipe_[0]);
                     close(breakPipe_[1]);
-                    throw std::runtime_error("unable to create tcp socket\n");
+                    OSCTAP_THROW(std::runtime_error("unable to create tcp socket\n"));
                 }
 
                 int reuse = 1;
@@ -154,11 +155,11 @@ namespace tap::osc {
                 SockaddrFromIpEndpointName(addr, localEndpoint);
                 if (::bind(listenSocket_, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
                     Cleanup();
-                    throw std::runtime_error("unable to bind tcp socket\n");
+                    OSCTAP_THROW(std::runtime_error("unable to bind tcp socket\n"));
                 }
                 if (::listen(listenSocket_, SOMAXCONN) < 0) {
                     Cleanup();
-                    throw std::runtime_error("unable to listen on tcp socket\n");
+                    OSCTAP_THROW(std::runtime_error("unable to listen on tcp socket\n"));
                 }
             }
 
@@ -204,7 +205,7 @@ namespace tap::osc {
                             break;
                         if (errno == EINTR)
                             continue;
-                        throw std::runtime_error("select failed\n");
+                        OSCTAP_THROW(std::runtime_error("select failed\n"));
                     }
 
                     if (FD_ISSET(breakPipe_[0], &readfds)) {

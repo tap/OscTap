@@ -139,10 +139,12 @@ jobs:
           CXX: ${{ matrix.cxx }}
 
       - name: Build
-        run: cmake --build build-freestanding --target OscFreestandingTest
+        run: cmake --build build-freestanding --target OscFreestandingTest OscNoExceptionsTest
 
-      - name: Run freestanding smoke test
-        run: ctest --test-dir build-freestanding -R OscFreestandingTest --output-on-failure
+      # OscNoExceptionsTest: the whole library (sockets, listeners) under
+      # -fno-exceptions, incl. malformed packets being dropped, not aborting.
+      - name: Run freestanding smoke test + no-exceptions test
+        run: ctest --test-dir build-freestanding -R "OscFreestandingTest|OscNoExceptionsTest" --output-on-failure
 
   aarch64-qemu:
     name: aarch64 cross-build + qemu (Pi-5-class / big-endian-agnostic)
