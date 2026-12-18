@@ -155,10 +155,14 @@ jobs:
       # Cross-compile for 64-bit Arm (the Raspberry Pi 5 ISA) and run the suite
       # under qemu-user, so the aarch64 build is proven green on every push. This
       # also exercises the endian-agnostic (de)serialization on a non-x86 target.
+      # qemu-user, not qemu-user-static: from Ubuntu 26.04 (now ubuntu-latest)
+      # qemu-user ships the static binaries and qemu-user-static is only a virtual
+      # package with no -static names; qemu-user's /usr/bin/qemu-aarch64 exists on
+      # 24.04 and 26.04 alike.
       - name: Install aarch64 toolchain + qemu-user
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++-aarch64-linux-gnu qemu-user-static
+          sudo apt-get install -y g++-aarch64-linux-gnu qemu-user
 
       - name: Configure (aarch64 cross; qemu as the test emulator)
         run: >
@@ -167,7 +171,7 @@ jobs:
           -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64
           -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc
           -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++
-          "-DCMAKE_CROSSCOMPILING_EMULATOR=qemu-aarch64-static;-L;/usr/aarch64-linux-gnu"
+          "-DCMAKE_CROSSCOMPILING_EMULATOR=qemu-aarch64;-L;/usr/aarch64-linux-gnu"
 
       - name: Build
         run: cmake --build build-aarch64
