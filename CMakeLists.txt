@@ -60,6 +60,13 @@ if(OSCPACK_BUILD_EXAMPLES)
   target_link_libraries(OscValidateTest oscpack)
   add_test(NAME OscValidateTest COMMAND OscValidateTest)
 
+  # MessageMappingOscPacketListener with RTTI: the plain CRTP shape plus the two
+  # oscpack-compatible shapes only dynamic_cast supports (sibling handler base,
+  # virtual base). The RTTI-free path is covered by OscNoExceptionsTest.
+  add_executable(OscMessageMappingTest tests/OscMessageMappingTest.cpp)
+  target_link_libraries(OscMessageMappingTest oscpack)
+  add_test(NAME OscMessageMappingTest COMMAND OscMessageMappingTest)
+
   # Length-prefix stream framing (OSC over TCP). The reassembly/DoS-guard logic is
   # transport-independent and tested without sockets. See OscStreamFramingTest.cpp.
   add_executable(OscStreamFramingTest tests/OscStreamFramingTest.cpp)
