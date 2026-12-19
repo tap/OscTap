@@ -63,6 +63,18 @@
 #endif
 #endif
 
+/* --- OSCTAP_HAS_RTTI --------------------------------------------------------
+   Auto-detected like OSCTAP_HAS_EXCEPTIONS: 0 under -fno-rtti (GCC/Clang) or
+   /GR- (MSVC), else 1. Overridable by pre-defining it to 0 or 1. Only
+   MessageMappingOscPacketListener consults it (dynamic_cast vs static_cast). */
+#ifndef OSCTAP_HAS_RTTI
+#if defined(__cpp_rtti) || defined(__GXX_RTTI) || (defined(_MSC_VER) && defined(_CPPRTTI))
+#define OSCTAP_HAS_RTTI 1
+#else
+#define OSCTAP_HAS_RTTI 0
+#endif
+#endif
+
 /* --- OSCTAP_FREESTANDING ----------------------------------------------------
    User-defined (e.g. -DOSCTAP_FREESTANDING) to drop the parts of the library
    that pull in hosted/heavyweight facilities -- <iostream> and the

@@ -41,6 +41,7 @@
 #include <map>
 #include <type_traits>
 
+#include "osctap/osc/OscConfig.h" // OSCTAP_HAS_RTTI
 #include "osctap/osc/OscPacketListener.h"
 
 namespace tap::osc {
@@ -56,16 +57,28 @@ namespace tap::osc {
         }
 
         virtual void ProcessMessage(const tap::osc::ReceivedMessage& m, const IpEndpointName& remoteEndpoint) {
-            // CRTP: T derives from this class, so a static_cast is exact -- and,
-            // unlike the former dynamic_cast, needs no RTTI (builds with -fno-rtti).
-            static_assert(std::is_base_of<MessageMappingOscPacketListener<T>, T>::value,
-                          "T must derive from MessageMappingOscPacketListener<T>");
             typename function_map_type::iterator i = functions_.find(m.AddressPattern());
             if (i != functions_.end())
-                (static_cast<T*>(this)->*(i->second))(m, remoteEndpoint);
+                (Self()->*(i->second))(m, remoteEndpoint);
         }
 
       private:
+#if OSCTAP_HAS_RTTI
+        // With RTTI, keep oscpack's dynamic_cast: besides the usual CRTP shape it
+        // also reaches a T that is a sibling base of the most-derived class
+        // (class L : public MessageMappingOscPacketListener<H>, public H) or that
+        // derives from this listener virtually -- neither works with static_cast.
+        T* Self() { return dynamic_cast<T*>(this); }
+#else
+        // Without RTTI, only the plain CRTP shape is supported: T must derive,
+        // non-virtually, from MessageMappingOscPacketListener<T>.
+        T* Self() {
+            static_assert(std::is_base_of<MessageMappingOscPacketListener<T>, T>::value,
+                          "without RTTI, T must derive from MessageMappingOscPacketListener<T>");
+            return static_cast<T*>(this);
+        }
+#endif
+
         struct cstr_compare {
             bool operator()(const char* lhs, const char* rhs) const { return std::strcmp(lhs, rhs) < 0; }
         };

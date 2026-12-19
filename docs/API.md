@@ -170,6 +170,10 @@ Abstract base: `virtual void ProcessPacket(const char* data, int size, const IpE
 
 ## Build-configuration seam — `osc/OscConfig.h`
 - `OSCTAP_HAS_EXCEPTIONS` — auto-detected (0 under `-fno-exceptions`).
+- `OSCTAP_HAS_RTTI` — auto-detected (0 under `-fno-rtti` / `/GR-`). Without RTTI,
+  `MessageMappingOscPacketListener<T>` requires `T` to derive from it directly and
+  non-virtually (plain CRTP); with RTTI it also accepts the sibling-handler and
+  virtual-base shapes oscpack supported.
 - `OSCTAP_FREESTANDING` — define to drop hosted-only facilities (`<iostream>`,
   `std::vector` `OwnedMessage`, `std::string operator<<`).
 - `OSCTAP_THROW(EXC)` — `throw` when exceptions are on; otherwise a non-returning

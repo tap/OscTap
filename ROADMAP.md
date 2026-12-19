@@ -172,8 +172,10 @@ See [Sanitizer strategy](#sanitizer-strategy) for scope and rationale.
       gates on `TryValidatePacket()` when exceptions are off, so a malformed datagram
       is dropped rather than aborting the process. `OscNoExceptionsTest` (in the
       `freestanding` job) checks this directly and over UDP/TCP loopback, and builds
-      with `-fno-rtti` too (`MessageMappingOscPacketListener` dispatches via
-      `static_cast`). `TcpTransmitSocket::TrySend()` reports a disconnected peer as
+      with `-fno-rtti` too: `MessageMappingOscPacketListener` keeps oscpack's
+      `dynamic_cast` when RTTI is on (so sibling-handler and virtual-base shapes keep
+      working; `OscMessageMappingTest`) and uses `static_cast` (plain CRTP only) when
+      `OSCTAP_HAS_RTTI` is 0. `TcpTransmitSocket::TrySend()` reports a disconnected peer as
       an error string instead of throwing, so the routine runtime failure is
       recoverable on any build.
 - [ ] **Non-throwing socket setup** — *deferred until a no-exceptions user needs the
