@@ -57,6 +57,17 @@ namespace {
             (void)quietTx.TryJoinMulticastGroup(osctap::IpEndpointName(239, 255, 0, 1, 0));
             (void)quietTx.TryLeaveMulticastGroup(osctap::IpEndpointName(239, 255, 0, 1, 0));
         }
+        // Receive loop on a socket-owned thread (CreateThread), errors returned.
+        if (quietRx.TryRunInBackground() == nullptr && quietRx.IsRunningInBackground()) {
+            (void)quietRx.StopBackground();
+        }
+        osctap::detail::SocketReceiveMultiplexer<osctap::detail::Implementation> quietMux(std::nothrow);
+        if (quietMux.OpenError() == nullptr) {
+            (void)quietMux.TryRunInBackground(); // no sockets: waits only for the break
+            (void)quietMux.StopBackground();
+        }
+        rx.RunInBackground();
+        rx.StopBackground();
 
         // TCP backend (ip/win32/TcpSocket.h): client Send + connection-aware server.
         osctap::TcpTransmitSocket tcpTx(ep);

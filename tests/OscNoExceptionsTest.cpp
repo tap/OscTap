@@ -15,6 +15,11 @@
       * the UDP layer's std::nothrow constructors and Try*() methods report setup
         failures (busy port, bad multicast group, descriptor exhaustion, a
         descriptor too large for select()) as returned errors, never fatally;
+      * TryRunInBackground() starts the receive loop on a thread without
+        std::thread, reports a thread that cannot be created as an error, and
+        StopBackground() / the destructor stop and join it;
+      * a std::nothrow OutboundPacketStream records overflow and misuse
+        (Error(), IsReady() false) instead of reaching the fatal handler;
       * MessageMappingOscPacketListener dispatches without RTTI;
       * TcpTransmitSocket::TrySend reports a disconnected peer as an error
         instead of aborting, and refuses further sends on the broken stream.
@@ -370,6 +375,139 @@ namespace {
         }
         const char* err = rx.TryRun(); // must return at once, not block or corrupt memory
         CHECK(err != nullptr && std::strstr(err, "FD_SETSIZE") != nullptr);
+        // The background form reports it synchronously and starts no thread.
+        CHECK(rx.TryRunInBackground() == err && !rx.IsRunningInBackground());
+    }
+
+    // --- Receive loop on a background thread, without std::thread -------------
+    void TestUdpBackgroundRun() {
+        CountingListener                  listener;
+        osctap::UdpListeningReceiveSocket rx(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener, std::nothrow);
+        if (const char* err = rx.OpenError())
+            Skip(err);
+        osctap::UdpTransmitSocket tx(osctap::IpEndpointName(127, 0, 0, 1, rx.LocalPort()), std::nothrow);
+        if (const char* err = tx.OpenError())
+            Skip(err);
+
+        char                         buf[64];
+        osctap::OutboundPacketStream p(buf, sizeof(buf), std::nothrow);
+        p << osctap::BeginMessage("/bg") << (int32_t)5 << osctap::EndMessage();
+        CHECK(p.Error() == nullptr && p.IsReady());
+
+        // Start, receive, stop -- twice, so a stop leaves no stray stop request behind.
+        for (int round = 1; round <= 2; ++round) {
+            CHECK(rx.TryRunInBackground() == nullptr);
+            CHECK(rx.IsRunningInBackground());
+            CHECK(rx.TryRunInBackground() != nullptr); // already running
+            tx.Send(p.Data(), p.Size());
+            CHECK(WaitForCount(listener, round));
+            CHECK(rx.StopBackground() == nullptr); // stopped normally
+            CHECK(!rx.IsRunningInBackground());
+        }
+        CHECK(rx.StopBackground() == nullptr); // nothing running: a no-op
+        CHECK(listener.count.load() == 2 && listener.sum.load() == 10);
+
+        // Setup errors are reported synchronously, with no thread started.
+        osctap::UdpListeningReceiveSocket busy(osctap::IpEndpointName(127, 0, 0, 1, rx.LocalPort()), &listener,
+                                               std::nothrow);
+        CHECK(busy.OpenError() != nullptr);
+        CHECK(busy.TryRunInBackground() == busy.OpenError() && !busy.IsRunningInBackground());
+
+        // Destroying a socket whose loop is still running stops and joins it first.
+        {
+            osctap::UdpListeningReceiveSocket scoped(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener, std::nothrow);
+            CHECK(scoped.OpenError() == nullptr && scoped.TryRunInBackground() == nullptr);
+        } // must not hang or crash
+    }
+
+#if defined(__linux__)
+    // A thread that cannot be created is a returned error, not an abort (std::thread
+    // would throw, and under -fno-exceptions abort). Forced by capping the address
+    // space below what a new thread's stack needs.
+    void TestUdpBackgroundThreadStartFailure() {
+        CountingListener                  listener;
+        osctap::UdpListeningReceiveSocket rx(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener, std::nothrow);
+        if (const char* err = rx.OpenError())
+            Skip(err);
+
+        long  pages = 0;
+        FILE* statm = std::fopen("/proc/self/statm", "r");
+        if (!statm || std::fscanf(statm, "%ld", &pages) != 1) {
+            if (statm)
+                std::fclose(statm);
+            std::printf("  (thread-start failure check skipped: cannot read /proc/self/statm)\n");
+            return;
+        }
+        std::fclose(statm);
+        const rlim_t inUse = (rlim_t)pages * (rlim_t)sysconf(_SC_PAGESIZE);
+
+        struct rlimit saved {};
+        getrlimit(RLIMIT_AS, &saved);
+        struct rlimit capped = saved;
+        capped.rlim_cur      = inUse + 256 * 1024; // far less than a default thread stack
+        if (setrlimit(RLIMIT_AS, &capped) != 0) {
+            std::printf("  (thread-start failure check skipped: cannot set RLIMIT_AS)\n");
+            return;
+        }
+        const char* err = rx.TryRunInBackground();
+        setrlimit(RLIMIT_AS, &saved);
+
+        if (err == nullptr) { // the platform found room after all: not a library failure
+            rx.StopBackground();
+            std::printf("  (thread-start failure check skipped: thread started despite RLIMIT_AS)\n");
+            return;
+        }
+        CHECK(std::strcmp(err, "unable to start background thread") == 0);
+        CHECK(!rx.IsRunningInBackground());
+        CHECK(rx.StopBackground() == nullptr);
+        // Once resources are back, the same socket starts normally.
+        CHECK(rx.TryRunInBackground() == nullptr);
+        CHECK(rx.StopBackground() == nullptr);
+    }
+#endif
+
+    // --- Packet writer: overflow and misuse are recorded, not fatal -------------
+    void TestNothrowPacketWriter() {
+        char buf[32];
+        {
+            osctap::OutboundPacketStream p(buf, sizeof(buf), std::nothrow);
+            p << osctap::BeginMessage("/overflow") << (int32_t)1 << (int32_t)2 << (int32_t)3 << (int32_t)4
+              << osctap::EndMessage();
+            CHECK(p.Error() != nullptr && std::strcmp(p.Error(), "out of buffer memory") == 0);
+            CHECK(!p.IsReady()); // a partly written packet is never "ready"
+            const std::size_t sizeAtError = p.Size();
+            p << (int32_t)5 << osctap::EndMessage() << osctap::BeginBundleImmediate();
+            CHECK(p.Size() == sizeAtError); // writes after the error are ignored
+
+            p.Clear(); // resets the error; the stream is usable again
+            CHECK(p.Error() == nullptr);
+            p << osctap::BeginMessage("/ok") << (int32_t)1 << osctap::EndMessage();
+            CHECK(p.Error() == nullptr && p.IsReady());
+
+            osctap::ReceivedMessage m(osctap::ReceivedPacket(p.Data(), (osctap::osc_bundle_element_size_t)p.Size()));
+            CHECK(std::strcmp(m.AddressPattern(), "/ok") == 0 && m.ArgumentsBegin()->AsInt32Unchecked() == 1);
+        }
+        {
+            osctap::OutboundPacketStream p(buf, sizeof(buf), std::nothrow);
+            p << osctap::EndMessage(); // EndMessage with no message in progress
+            CHECK(p.Error() != nullptr && std::strstr(p.Error(), "EndMessage") != nullptr);
+        }
+        {
+            osctap::OutboundPacketStream p(buf, sizeof(buf), std::nothrow);
+            p << osctap::BeginMessage("/a") << osctap::BeginMessage("/b"); // nested message
+            CHECK(p.Error() != nullptr && !p.IsReady());
+        }
+        {
+            osctap::OutboundPacketStream p(buf, sizeof(buf), std::nothrow);
+            p << osctap::EndBundle(); // no bundle in progress
+            CHECK(p.Error() != nullptr);
+        }
+        {
+            char                         tiny[8];
+            osctap::OutboundPacketStream p(tiny, sizeof(tiny), std::nothrow);
+            p << osctap::BeginBundleImmediate(); // a bundle header alone needs 16 bytes
+            CHECK(p.Error() != nullptr && !p.IsReady());
+        }
     }
 
     // --- TCP loopback: malformed frames on the stream before a valid one ------
@@ -442,6 +580,11 @@ namespace {
 } // namespace
 
 int main() {
+#if defined(__linux__)
+    // First, before any thread exists: glibc caches the stacks of joined threads,
+    // and a cached stack would let pthread_create() succeed despite the cap.
+    TestUdpBackgroundThreadStartFailure();
+#endif
     TestListenerGate();
     TestUdpLoopback();
     TestTcpLoopback();
@@ -449,11 +592,14 @@ int main() {
     TestUdpMulticastErrors();
     TestUdpDescriptorExhaustion();
     TestUdpDescriptorAboveFdSetSize();
+    TestUdpBackgroundRun();
+    TestNothrowPacketWriter();
     TestMessageMapping();
     TestTcpTrySendAfterPeerCloses();
 
     if (failures == 0)
         std::printf("OscNoExceptionsTest: OK (malformed packets dropped directly and over UDP/TCP; "
-                    "RTTI-free mapping; TrySend survives a closed peer)\n");
+                    "RTTI-free mapping; TrySend survives a closed peer; nothrow UDP setup, background "
+                    "thread and packet writer)\n");
     return failures == 0 ? 0 : 1;
 }

@@ -20,17 +20,32 @@ Serializes OSC into a caller-owned buffer (no heap).
 | Member | Notes |
 |--------|-------|
 | `OutboundPacketStream(char* buf, size_t capacity)` | wrap a buffer |
+| `OutboundPacketStream(char* buf, size_t capacity, std::nothrow)` | never throws: errors are recorded (below) |
+| `const char* Error() const` | `std::nothrow` streams: `nullptr`, or the first error |
 | `const char* Data() const` · `size_t Size() const` | the framed bytes so far |
 | `size_t Capacity() const` | buffer size |
-| `void Clear()` | reset to empty |
-| `bool IsReady() const` | all messages/bundles closed |
+| `void Clear()` | reset to empty (and clear `Error()`) |
+| `bool IsReady() const` | all messages/bundles closed, and no `Error()` |
 | `bool IsMessageInProgress() const` · `bool IsBundleInProgress() const` | |
 | `operator<<( T )` | append a value or manipulator (below) |
 
 Streamed value types: `bool` (→`T`/`F`), `int32_t`, `int64_t`, `float`, `double`,
 `char`, `const char*` / `std::string` / `string_view` (→ string), `Blob`,
 `Symbol`, `TimeTag`, `MidiMessage`, `RgbaColor`. Overflowing the buffer throws
-`OutOfBufferMemoryException`.
+`OutOfBufferMemoryException`; misordered Begin/End manipulators throw the exceptions below.
+With exceptions disabled, those go to the `OSCTAP_THROW` fatal handler.
+
+**Without exceptions**, construct with `std::nothrow`. The first overflow or misuse is
+recorded instead: `Error()` returns the text the exception would have carried (e.g.
+`"out of buffer memory"`), every later write is ignored, and `IsReady()` is `false`, so a
+partly written packet is never mistaken for a complete one. `Clear()` resets the stream.
+
+```cpp
+osctap::OutboundPacketStream p(buf, sizeof(buf), std::nothrow);
+p << osctap::BeginMessage("/level") << level << osctap::EndMessage();
+if (p.IsReady()) socket.Send(p.Data(), p.Size());
+else             report(p.Error());   // e.g. "out of buffer memory"
+```
 
 ### Manipulators & types — `osc/OscTypes.h`
 `BeginMessage(addr)` · `EndMessage()` · `BeginBundle(timeTag=1)` ·
@@ -158,6 +173,22 @@ Abstract base: `virtual void ProcessPacket(const char* data, int size, const IpE
   tap::osc::UdpListeningReceiveSocket rx(endpoint, &listener, std::nothrow);
   if (const char* err = rx.OpenError()) { /* port busy, out of descriptors, ... */ }
   else if (const char* err = rx.TryRun()) { /* the receive loop failed */ }
+  ```
+- **Receiving on a background thread** (`UdpListeningReceiveSocket` and
+  `SocketReceiveMultiplexer`): `TryRunInBackground()` starts the loop on a thread the
+  object owns (`pthread_create` / `CreateThread`). It returns an error, instead of
+  throwing or aborting as `std::thread` does when no thread can be created, and it
+  checks every setup condition synchronously, so `nullptr` means the loop is running.
+  `StopBackground()` breaks the loop, joins the thread and returns the loop's result
+  (`nullptr` if stopped normally); it leaves no stop request pending, so the loop can be
+  started again. The destructor stops and joins a loop that is still running.
+  `RunInBackground()` is the throwing form; `IsRunningInBackground()` reports the state.
+  Listeners then run on that thread and must not let exceptions escape.
+
+  ```cpp
+  if (const char* err = rx.TryRunInBackground()) { /* not running: why */ }
+  // ... the loop receives on its own thread ...
+  if (const char* err = rx.StopBackground())     { /* the loop had failed */ }
   ```
 - **Stopping `Run()`** (UDP and TCP alike): `Break()` from a listener/timer callback on the
   `Run()` thread; `AsynchronousBreak()` from another thread or a signal handler. A single

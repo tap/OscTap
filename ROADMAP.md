@@ -188,9 +188,15 @@ See [Sanitizer strategy](#sanitizer-strategy) for scope and rationale.
       `TryLocalEndpointFor` / `TryRun`. `TryRun()` also refuses descriptors at or above
       `FD_SETSIZE` (posix `select()`), which previously overflowed the `fd_set`, and
       the win32 loop now handles `WAIT_FAILED` instead of indexing out of range.
+      `TryRunInBackground()` / `StopBackground()` run the loop on a thread the socket
+      owns (`pthread_create` / `CreateThread`), so thread startup is a returned error
+      too, where `std::thread` would throw or, without exceptions, abort.
+      `OutboundPacketStream` has the matching `std::nothrow` mode: overflow and misuse
+      are recorded (`Error()`, `IsReady()` false) instead of reaching the fatal handler.
       Covered by `OscNoExceptionsTest` (busy port, bad multicast group, descriptor
-      exhaustion, descriptor above `FD_SETSIZE`) and `OscUdpTest` (same strings from
-      both forms).
+      exhaustion, descriptor above `FD_SETSIZE`, background start/stop/restart, a
+      thread that cannot be created, writer overflow and misuse) and `OscUdpTest` (same
+      strings from both forms; background loop under TSan).
 - [ ] **Non-throwing TCP socket setup** — the same shape for `TcpTransmitSocket` /
       `TcpListeningReceiveSocket` (sending already has `TrySend()`). Until then, a TCP
       socket creation / connect / bind / listen failure is fatal on a `-fno-exceptions`

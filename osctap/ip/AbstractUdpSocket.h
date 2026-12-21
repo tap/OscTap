@@ -60,6 +60,14 @@
 //       if (const char* err = rx.OpenError()) { /* port busy, no descriptors, ... */ }
 //       else if (const char* err = rx.TryRun()) { /* the receive loop failed */ }
 //
+//   To receive on a background thread, use TryRunInBackground() / StopBackground()
+//   rather than std::thread, whose constructor throws (or, built with exceptions
+//   disabled, aborts) when no thread can be created:
+//
+//       if (const char* err = rx.TryRunInBackground()) { /* not running: why */ }
+//       ...
+//       if (const char* err = rx.StopBackground()) { /* the loop failed */ }
+//
 // The two forms report the same conditions with the same strings. Send(),
 // SendTo() and ReceiveFrom() never throw in either form (errors are ignored, as
 // in oscpack); SetEnableBroadcast() and SetAllowReuse() likewise.
@@ -77,6 +85,13 @@ namespace tap::osc {
         template <typename Impl_T>
         class SocketReceiveMultiplexer {
             typename Impl_T::socket_multiplexer_t impl_;
+            typename Impl_T::background_thread_t  thread_;
+            const char*                           backgroundResult_ = nullptr; // written by thread_, read after Join
+
+            static void RunOnBackgroundThread(void* self) {
+                SocketReceiveMultiplexer* mux = static_cast<SocketReceiveMultiplexer*>(self);
+                mux->backgroundResult_        = mux->impl_.TryRun();
+            }
 
           public:
             using implementation_t = Impl_T;
@@ -86,6 +101,9 @@ namespace tap::osc {
             // created. The std::nothrow form never throws: check OpenError().
             SocketReceiveMultiplexer() { ThrowIfSocketError(impl_.OpenError()); }
             explicit SocketReceiveMultiplexer(std::nothrow_t) {}
+
+            // A loop still running in the background is stopped and joined first.
+            ~SocketReceiveMultiplexer() { StopBackground(); }
 
             // nullptr if the multiplexer is ready, else why it could not be created.
             const char* OpenError() const { return impl_.OpenError(); }
@@ -119,6 +137,39 @@ namespace tap::osc {
             void        AsynchronousBreak() {
                 impl_.AsynchronousBreak();
             } // call this from another thread or signal handler to exit the Run() state
+
+            // Run the loop on a background thread that this object owns. Unlike starting
+            // std::thread yourself -- which throws, or with exceptions disabled aborts,
+            // when no thread can be created -- TryRunInBackground() reports that as an
+            // error. Every condition TryRun() checks before looping is checked here too,
+            // synchronously, so nullptr means the loop really is running. Errors that end
+            // the loop later are returned by StopBackground().
+            //
+            // Listeners then run on that thread (they must not let an exception escape,
+            // just as with std::thread). Attach/detach only while it is not running.
+            const char* TryRunInBackground() {
+                if (thread_.IsRunning())
+                    return "background thread already running";
+                if (const char* err = impl_.RunPreconditionError())
+                    return err;
+                backgroundResult_ = nullptr;
+                return thread_.TryStart(&RunOnBackgroundThread, this);
+            }
+            void RunInBackground() { ThrowIfSocketError(TryRunInBackground()); }
+            bool IsRunningInBackground() const { return thread_.IsRunning(); }
+
+            // Stop the background loop and wait for its thread to finish. Returns the
+            // loop's result: nullptr if it was stopped normally (or none was running),
+            // else the error that ended it. Leaves no stop request pending, so a later
+            // Run()/TryRunInBackground() starts normally. Never throws.
+            const char* StopBackground() {
+                if (!thread_.IsRunning())
+                    return nullptr;
+                impl_.AsynchronousBreak();
+                thread_.Join();
+                impl_.ClearBreak(); // in case the loop had already exited on its own
+                return backgroundResult_;
+            }
         };
 
         template <typename Impl_T>
@@ -270,7 +321,10 @@ namespace tap::osc {
                 mux_.AttachSocketListener(&this->impl_, listener_);
             }
 
-            ~UdpListeningReceiveSocket() { mux_.DetachSocketListener(&this->impl_, listener_); }
+            ~UdpListeningReceiveSocket() {
+                mux_.StopBackground(); // before detaching: the loop iterates the listeners
+                mux_.DetachSocketListener(&this->impl_, listener_);
+            }
 
             // see SocketReceiveMultiplexer above for the behaviour of these methods...
             const char* TryRun() {
@@ -278,9 +332,17 @@ namespace tap::osc {
                     return err;
                 return mux_.TryRun();
             }
-            void Run() { ThrowIfSocketError(TryRun()); }
-            void Break() { mux_.Break(); }
-            void AsynchronousBreak() { mux_.AsynchronousBreak(); }
+            const char* TryRunInBackground() {
+                if (const char* err = this->OpenError())
+                    return err;
+                return mux_.TryRunInBackground();
+            }
+            void        RunInBackground() { ThrowIfSocketError(TryRunInBackground()); }
+            bool        IsRunningInBackground() const { return mux_.IsRunningInBackground(); }
+            const char* StopBackground() { return mux_.StopBackground(); }
+            void        Run() { ThrowIfSocketError(TryRun()); }
+            void        Break() { mux_.Break(); }
+            void        AsynchronousBreak() { mux_.AsynchronousBreak(); }
         };
 
     } // namespace detail
