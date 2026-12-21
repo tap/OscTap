@@ -371,6 +371,16 @@ namespace tap::osc {
                     Cleanup();
                     return openError_ = "unable to listen on tcp socket";
                 }
+                // Non-blocking, so accept() never waits: a connection select() reported
+                // can be gone by the time accept() runs (the client reset it, or -- on
+                // macOS/BSD -- the kernel dropped it when an earlier accept() ran out of
+                // descriptors). A blocking accept() would then wait for, and in
+                // RefusePendingConnection() discard, the next client.
+                const int listenFlags = fcntl(listenSocket_, F_GETFL, 0);
+                if (listenFlags == -1 || fcntl(listenSocket_, F_SETFL, listenFlags | O_NONBLOCK) == -1) {
+                    Cleanup();
+                    return openError_ = "unable to set up tcp socket";
+                }
 
                 // A spare descriptor, given up for a moment when the process runs out of
                 // descriptors so a pending connection can be accepted and refused (see
@@ -421,6 +431,12 @@ namespace tap::osc {
                     return true;
                 }
 
+                // macOS/BSD hand the listening socket's O_NONBLOCK on to accepted sockets
+                // (Linux does not): keep connections blocking everywhere.
+                const int connFlags = fcntl(conn, F_GETFL, 0);
+                if (connFlags != -1 && (connFlags & O_NONBLOCK))
+                    fcntl(conn, F_SETFL, connFlags & ~O_NONBLOCK);
+
                 int one = 1;
                 setsockopt(conn, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
                 connections_.emplace(std::piecewise_construct, std::forward_as_tuple(conn),
@@ -430,16 +446,21 @@ namespace tap::osc {
 
             // With no descriptor free, frees the spare one, accepts the pending connection
             // and closes it at once (the client sees it refused), then takes the spare
-            // back. Returns false if there is no spare or the accept still failed.
+            // back. Returns false if there is no spare or the accept still failed. (On
+            // macOS/BSD the kernel has already dropped the connection whose accept() ran
+            // out of descriptors; the queue may then be empty, and the non-blocking
+            // accept() returns EAGAIN -- nothing is pending, so nothing can spin.)
             bool RefusePendingConnection() {
                 if (reserveFd_ == -1)
                     return false;
                 ::close(reserveFd_);
-                int conn = ::accept(listenSocket_, 0, 0);
+                const int  conn  = ::accept(listenSocket_, 0, 0);
+                const int  err   = errno;
+                const bool empty = conn == -1 && (err == EAGAIN || err == EWOULDBLOCK);
                 if (conn != -1)
                     ::close(conn);
                 reserveFd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
-                return conn != -1;
+                return conn != -1 || empty;
             }
 
             void ServiceConnection(int fd, char* buf, std::size_t bufSize) {
