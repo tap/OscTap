@@ -308,8 +308,11 @@ namespace {
         }
 
         // 2. No spare descriptor (none was free when the server was set up): the loop
-        //    pauses between attempts instead of spinning, and accepts the queued client
-        //    once descriptors are free again -- its message is delivered.
+        //    pauses between attempts instead of spinning, and serves clients again once
+        //    descriptors are free. On Linux the kernel keeps the queued connection, so
+        //    its message is delivered then; macOS/BSD drop a connection whose accept()
+        //    ran out of descriptors (that client sees a reset), so there only the
+        //    new client is checked.
         {
             RecordingListener listener;
             DescriptorFiller  filler;
@@ -333,10 +336,24 @@ namespace {
                 std::printf("  receive loop used %.3f s of CPU in 0.5 s while out of descriptors\n", cpu);
 
             filler.Release();
+#if defined(__linux__)
             for (int i = 0; i < 500 && listener.count.load() < 1; ++i)
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            CHECK(listener.count.load() == 1);
+#endif
+            const int before = listener.count.load();
+            {
+                osctap::TcpTransmitSocket fresh(osctap::IpEndpointName(127, 0, 0, 1, port));
+                n = BuildMessage(buf, sizeof(buf), "/fresh");
+                fresh.Send(buf, n);
+                for (int i = 0; i < 500 && listener.count.load() < before + 1; ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
             CHECK(server.StopBackground() == nullptr);
-            CHECK(listener.addresses.size() == 1 && listener.addresses[0] == "/queued");
+            CHECK(!listener.addresses.empty() && listener.addresses.back() == "/fresh");
+#if defined(__linux__)
+            CHECK(listener.addresses.size() == 2 && listener.addresses[0] == "/queued");
+#endif
         }
     }
 
