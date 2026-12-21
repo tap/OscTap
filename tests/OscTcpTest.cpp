@@ -7,6 +7,10 @@
     per-connection deframer's reassembly through actual sockets, not just a unit
     test). Verifies every packet arrives intact and in order, then stops the
     server with AsynchronousBreak() from the main thread.
+
+    Also checks the select() limit: a connection accepted on a descriptor at or
+    above FD_SETSIZE is refused (closed) while the server keeps serving, and Run()
+    refuses a listening socket above the limit instead of overflowing the fd_set.
 */
 
 #include <atomic>
@@ -17,6 +21,11 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/select.h>
+#include <unistd.h>
 
 #include "osctap/ip/IpEndpointName.h"
 #include "osctap/ip/TcpSocket.h"
@@ -55,6 +64,120 @@ namespace {
             ++failures;                                                                                                \
         }                                                                                                              \
     } while (0)
+
+    // Opens /dev/null until a descriptor >= `upTo` is open, so the next socket
+    // lands at a known number (or until the table is full).
+    struct DescriptorFiller {
+        std::vector<int> fds;
+        void             FillUntil(int upTo) {
+            for (;;) {
+                int fd = ::open("/dev/null", O_RDONLY);
+                if (fd < 0)
+                    return;
+                fds.push_back(fd);
+                if (fd >= upTo)
+                    return;
+            }
+        }
+        void Release() {
+            for (int fd : fds)
+                ::close(fd);
+            fds.clear();
+        }
+        ~DescriptorFiller() { Release(); }
+    };
+
+    struct ScopedNoFileLimit {
+        struct rlimit saved {};
+        bool          ok = false;
+        explicit ScopedNoFileLimit(rlim_t soft) {
+            if (getrlimit(RLIMIT_NOFILE, &saved) != 0)
+                return;
+            if (saved.rlim_max != RLIM_INFINITY && soft > saved.rlim_max)
+                return;
+            struct rlimit raised = saved;
+            raised.rlim_cur      = soft;
+            ok                   = setrlimit(RLIMIT_NOFILE, &raised) == 0;
+        }
+        ~ScopedNoFileLimit() {
+            if (ok)
+                setrlimit(RLIMIT_NOFILE, &saved);
+        }
+    };
+
+    std::size_t BuildMessage(char* buf, std::size_t cap, const char* address) {
+        osctap::OutboundPacketStream p(buf, cap);
+        p << osctap::BeginMessage(address) << (int32_t)1 << osctap::EndMessage();
+        return p.Size();
+    }
+
+    // A client can make the server accept() onto a descriptor >= FD_SETSIZE just by
+    // connecting while the process has many files open. FD_SET on that descriptor
+    // used to write past the fd_set. The server must refuse that connection and keep
+    // serving others.
+    void TestDescriptorAboveFdSetSize() {
+        ScopedNoFileLimit limit(FD_SETSIZE + 64);
+        if (!limit.ok) {
+            std::printf("  (FD_SETSIZE check skipped: cannot raise RLIMIT_NOFILE above FD_SETSIZE)\n");
+            return;
+        }
+
+        RecordingListener                 listener;
+        osctap::TcpListeningReceiveSocket server(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener);
+        const int                         port = server.LocalEndpointFor(osctap::IpEndpointName(127, 0, 0, 1, 0)).port;
+        std::thread                       serverThread([&] { server.Run(); });
+
+        char        buf[64];
+        std::size_t n;
+
+        // The client socket and the accepted one both land at or above FD_SETSIZE.
+        DescriptorFiller filler;
+        filler.FillUntil(FD_SETSIZE - 1);
+        {
+            osctap::TcpTransmitSocket refused(osctap::IpEndpointName(127, 0, 0, 1, port));
+            CHECK(refused.Socket() >= FD_SETSIZE);
+            n = BuildMessage(buf, sizeof(buf), "/refused");
+            // The server closes the connection on accept: the first send may still be
+            // buffered by the kernel, a later one fails once the reset arrives.
+            bool failed = false;
+            for (int i = 0; i < 400 && !failed; ++i) {
+                failed = refused.TrySend(buf, n) != nullptr;
+                if (!failed)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            CHECK(failed);
+        }
+
+        // Run() refuses a listening socket it could not put in the fd_set.
+        {
+            RecordingListener                 unused;
+            osctap::TcpListeningReceiveSocket high(osctap::IpEndpointName(127, 0, 0, 1, 0), &unused);
+            CHECK(high.Socket() >= FD_SETSIZE);
+            bool threw = false;
+            try {
+                high.Run(); // must return at once, not block or corrupt memory
+            }
+            catch (const std::runtime_error& e) {
+                threw = std::strstr(e.what(), "FD_SETSIZE") != nullptr;
+            }
+            CHECK(threw);
+        }
+        filler.Release();
+
+        // The server is still running and serves a new connection.
+        {
+            osctap::TcpTransmitSocket ok(osctap::IpEndpointName(127, 0, 0, 1, port));
+            n = BuildMessage(buf, sizeof(buf), "/after");
+            CHECK(ok.TrySend(buf, n) == nullptr);
+            for (int i = 0; i < 500 && listener.count.load() < 1; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+
+        server.AsynchronousBreak();
+        serverThread.join();
+        CHECK(listener.count.load() == 1);
+        CHECK(listener.addresses.size() == 1 && listener.addresses[0] == "/after");
+    }
 
 } // namespace
 
@@ -154,6 +277,8 @@ int main() {
         delete cli;
     }
 
+    TestDescriptorAboveFdSetSize();
+
     CHECK(listener.count.load() == 4);
     if (listener.addresses.size() == 4) {
         CHECK(listener.addresses[0] == "/m1" && listener.sizes[0] == 11);
@@ -163,6 +288,7 @@ int main() {
     }
 
     if (failures == 0)
-        std::printf("OscTcpTest: OK (4 packets over TCP, incl. a reassembled 4000-byte message)\n");
+        std::printf("OscTcpTest: OK (4 packets over TCP, incl. a reassembled 4000-byte message; "
+                    "FD_SETSIZE connections refused)\n");
     return failures == 0 ? 0 : 1;
 }
