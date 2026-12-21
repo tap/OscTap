@@ -178,15 +178,24 @@ See [Sanitizer strategy](#sanitizer-strategy) for scope and rationale.
       `OSCTAP_HAS_RTTI` is 0. `TcpTransmitSocket::TrySend()` reports a disconnected peer as
       an error string instead of throwing, so the routine runtime failure is
       recoverable on any build.
-- [ ] **Non-throwing socket setup** — *deferred until a no-exceptions user needs the
-      POSIX/win32 backends* (the current no-exceptions targets don't: the Pico uses
-      lwIP, Android sends from the JVM). Today, on a `-fno-exceptions` build, a socket
-      creation / bind / connect / multicast-join failure is fatal. Intended shape,
-      matching `TryValidatePacket`/`TrySend`: `const char*`-returning `TryOpen` /
-      `TryBind` / `TryConnect` / `TryJoinMulticastGroup` (`nullptr` == success), with
-      the existing throwing constructors and methods delegating to them so there is
-      one source of truth and the oscpack-compatible API is unchanged. Needs
-      two-phase construction, since the UDP socket currently opens in its constructor.
+- [x] **Non-throwing UDP socket setup** — *landed.* The posix and win32 UDP backends
+      never throw: they record a failure to create the socket / multiplexer and return
+      `nullptr` or a static error string from every setup operation. The public
+      wrapper (`ip/AbstractUdpSocket.h`) is the only layer that throws, so the
+      oscpack-compatible constructors and methods are unchanged, and adds the
+      non-throwing forms: `std::nothrow` constructors + `OpenError()`, and `TryBind` /
+      `TryConnect` / `TryJoinMulticastGroup` / `TryLeaveMulticastGroup` /
+      `TryLocalEndpointFor` / `TryRun`. `TryRun()` also refuses descriptors at or above
+      `FD_SETSIZE` (posix `select()`), which previously overflowed the `fd_set`, and
+      the win32 loop now handles `WAIT_FAILED` instead of indexing out of range.
+      Covered by `OscNoExceptionsTest` (busy port, bad multicast group, descriptor
+      exhaustion, descriptor above `FD_SETSIZE`) and `OscUdpTest` (same strings from
+      both forms).
+- [ ] **Non-throwing TCP socket setup** — the same shape for `TcpTransmitSocket` /
+      `TcpListeningReceiveSocket` (sending already has `TrySend()`). Until then, a TCP
+      socket creation / connect / bind / listen failure is fatal on a `-fno-exceptions`
+      build. The posix TCP server also still needs an `FD_SETSIZE` guard on accepted
+      descriptors (remotely triggerable; see the review on PR #32).
 - [x] **aarch64 (Raspberry Pi 5) CI under QEMU** — *landed.* The `aarch64-qemu` CI
       job cross-compiles the suite with `aarch64-linux-gnu-g++` and runs it under
       `qemu-user` (via `CMAKE_CROSSCOMPILING_EMULATOR`), proving the Pi-5-class build

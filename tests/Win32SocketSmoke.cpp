@@ -15,6 +15,7 @@
 */
 
 #include <cstdio>
+#include <new> // std::nothrow
 
 #include "osctap/ip/IpEndpointName.h"
 #include "osctap/ip/PacketListener.h"
@@ -44,6 +45,18 @@ namespace {
         osctap::UdpListeningReceiveSocket rx(osctap::IpEndpointName(osctap::IpEndpointName::ANY_ADDRESS, 9000),
                                              &listener);
         rx.AsynchronousBreak();
+
+        // Non-throwing UDP API (std::nothrow constructors + Try*()), also usable with
+        // exceptions disabled.
+        osctap::UdpListeningReceiveSocket quietRx(osctap::IpEndpointName(osctap::IpEndpointName::ANY_ADDRESS, 9002),
+                                                  &listener, std::nothrow);
+        if (quietRx.OpenError() == nullptr && quietRx.TryRun() == nullptr) {
+            osctap::UdpTransmitSocket quietTx(ep, std::nothrow);
+            osctap::IpEndpointName    local;
+            (void)quietTx.TryLocalEndpointFor(ep, local);
+            (void)quietTx.TryJoinMulticastGroup(osctap::IpEndpointName(239, 255, 0, 1, 0));
+            (void)quietTx.TryLeaveMulticastGroup(osctap::IpEndpointName(239, 255, 0, 1, 0));
+        }
 
         // TCP backend (ip/win32/TcpSocket.h): client Send + connection-aware server.
         osctap::TcpTransmitSocket tcpTx(ep);

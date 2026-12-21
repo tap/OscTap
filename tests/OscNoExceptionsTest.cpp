@@ -12,6 +12,9 @@
         non-throwing TryValidatePacket gate) instead of reaching OSCTAP_THROW's
         fatal handler -- so one bad datagram cannot abort the process;
       * the same holds end to end through real UDP and TCP loopback sockets;
+      * the UDP layer's std::nothrow constructors and Try*() methods report setup
+        failures (busy port, bad multicast group, descriptor exhaustion, a
+        descriptor too large for select()) as returned errors, never fatally;
       * MessageMappingOscPacketListener dispatches without RTTI;
       * TcpTransmitSocket::TrySend reports a disconnected peer as an error
         instead of aborting, and refuses further sends on the broken stream.
@@ -43,6 +46,14 @@ namespace {
         std::fflush(stdout);
         std::_Exit(1);
     }
+
+    // Loopback networking is unavailable in this environment (seen through the
+    // non-throwing API): SKIP, as the hosted socket tests do.
+    [[noreturn]] void Skip(const char* why) {
+        std::printf("OscNoExceptionsTest: SKIP (loopback networking unavailable: %s)\n", why);
+        std::fflush(stdout);
+        std::_Exit(77);
+    }
 } // namespace
 
 // Must be defined before any OscTap header is included.
@@ -50,7 +61,13 @@ namespace {
 
 #include <chrono>
 #include <cstring>
+#include <new> // std::nothrow
 #include <thread>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <unistd.h>
 
 // Every public header, so all of them are compile-checked under -fno-exceptions.
 #include "osctap/ip/IpEndpointName.h"
@@ -204,23 +221,26 @@ namespace {
     void TestUdpLoopback() {
         CountingListener listener;
 
-        t_inSocketSetup = true;
-        osctap::UdpListeningReceiveSocket receiver(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener);
-        osctap::UdpTransmitSocket         sender(osctap::IpEndpointName(127, 0, 0, 1, receiver.LocalPort()));
-        t_inSocketSetup = false;
+        // The std::nothrow constructors: a networking failure is a returned error,
+        // never the fatal handler.
+        osctap::UdpListeningReceiveSocket receiver(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener, std::nothrow);
+        if (const char* err = receiver.OpenError())
+            Skip(err);
+        osctap::UdpTransmitSocket sender(osctap::IpEndpointName(127, 0, 0, 1, receiver.LocalPort()), std::nothrow);
+        if (const char* err = sender.OpenError())
+            Skip(err);
 
-        std::thread runner([&] { receiver.Run(); });
+        const char* runResult = "TryRun() did not return";
+        std::thread runner([&] { runResult = receiver.TryRun(); });
 
         char                         buf[256];
         osctap::OutboundPacketStream p(buf, sizeof(buf));
         p << osctap::BeginMessage("/udp") << (int32_t)42 << osctap::EndMessage();
 
-        t_inSocketSetup = true;
         for (const Malformed& bad : kMalformed)
             if (bad.size > 0) // a zero-length datagram is not delivered to the listener
                 sender.Send(bad.data, (std::size_t)bad.size);
         sender.Send(p.Data(), p.Size());
-        t_inSocketSetup = false;
 
         CHECK(WaitForCount(listener, 1));
         std::this_thread::sleep_for(std::chrono::milliseconds(20)); // nothing else may arrive
@@ -228,7 +248,128 @@ namespace {
         receiver.AsynchronousBreak();
         runner.join();
 
+        CHECK(runResult == nullptr); // stopped by AsynchronousBreak(), not by an error
         CHECK(listener.count.load() == 1 && listener.sum.load() == 42);
+    }
+
+    // --- UDP setup failures are returned, not fatal ----------------------------
+    void TestUdpBindConflict() {
+        CountingListener         listener;
+        osctap::UdpReceiveSocket holder(osctap::IpEndpointName(127, 0, 0, 1, 0), std::nothrow);
+        if (const char* err = holder.OpenError())
+            Skip(err);
+        const osctap::IpEndpointName busy(127, 0, 0, 1, holder.LocalPort());
+
+        osctap::UdpReceiveSocket second(busy, std::nothrow); // port already bound (no SO_REUSEADDR)
+        CHECK(second.OpenError() != nullptr && std::strcmp(second.OpenError(), "unable to bind udp socket") == 0);
+        CHECK(!second.IsBound());
+
+        osctap::UdpListeningReceiveSocket listening(busy, &listener, std::nothrow);
+        CHECK(listening.OpenError() != nullptr);
+        // TryRun() reports the setup error at once instead of running an unbound socket.
+        CHECK(listening.TryRun() == listening.OpenError());
+
+        // Try* methods on a socket that is open but failed to bind still work.
+        CHECK(second.TryBind(osctap::IpEndpointName(127, 0, 0, 1, 0)) == nullptr);
+        CHECK(second.IsBound() && second.LocalPort() != 0);
+    }
+
+    void TestUdpMulticastErrors() {
+        osctap::UdpReceiveSocket s(osctap::IpEndpointName(osctap::IpEndpointName::ANY_ADDRESS, 0), std::nothrow);
+        if (const char* err = s.OpenError())
+            Skip(err);
+        // 127.0.0.1 is not a multicast group: IP_ADD_MEMBERSHIP fails (EINVAL).
+        CHECK(s.TryJoinMulticastGroup(osctap::IpEndpointName(127, 0, 0, 1, 0)) != nullptr);
+        // Leaving a group that was never joined fails too (EADDRNOTAVAIL).
+        CHECK(s.TryLeaveMulticastGroup(osctap::IpEndpointName(239, 255, 0, 77, 0)) != nullptr);
+    }
+
+    // Opens /dev/null until the descriptor table is full (or `upTo` is reached), so
+    // the next socket()/pipe() fails or lands on a known descriptor number.
+    struct DescriptorFiller {
+        std::vector<int> fds;
+        void             FillUntil(int upTo) {
+            for (;;) {
+                int fd = ::open("/dev/null", O_RDONLY);
+                if (fd < 0)
+                    return; // EMFILE: table full
+                fds.push_back(fd);
+                if (fd >= upTo)
+                    return;
+            }
+        }
+        ~DescriptorFiller() {
+            for (int fd : fds)
+                ::close(fd);
+        }
+    };
+
+    struct ScopedNoFileLimit {
+        struct rlimit saved {};
+        bool          ok = false;
+        explicit ScopedNoFileLimit(rlim_t soft) {
+            if (getrlimit(RLIMIT_NOFILE, &saved) != 0)
+                return;
+            if (saved.rlim_max != RLIM_INFINITY && soft > saved.rlim_max)
+                return;
+            struct rlimit lowered = saved;
+            lowered.rlim_cur      = soft;
+            ok                    = setrlimit(RLIMIT_NOFILE, &lowered) == 0;
+        }
+        ~ScopedNoFileLimit() {
+            if (ok)
+                setrlimit(RLIMIT_NOFILE, &saved);
+        }
+    };
+
+    // Descriptor exhaustion: socket() and pipe() fail. Every std::nothrow
+    // constructor reports it; every Try*() on the dead socket returns that error.
+    void TestUdpDescriptorExhaustion() {
+        CountingListener  listener;
+        ScopedNoFileLimit limit(64);
+        if (!limit.ok) {
+            std::printf("  (descriptor-exhaustion check skipped: cannot set RLIMIT_NOFILE)\n");
+            return;
+        }
+        DescriptorFiller filler;
+        filler.FillUntil(1 << 30);
+
+        osctap::UdpTransmitSocket tx(osctap::IpEndpointName(127, 0, 0, 1, 9), std::nothrow);
+        CHECK(tx.OpenError() != nullptr && std::strcmp(tx.OpenError(), "unable to create udp socket") == 0);
+        CHECK(tx.TryBind(osctap::IpEndpointName(127, 0, 0, 1, 0)) == tx.OpenError());
+        CHECK(tx.TryConnect(osctap::IpEndpointName(127, 0, 0, 1, 9)) == tx.OpenError());
+        CHECK(tx.TryJoinMulticastGroup(osctap::IpEndpointName(239, 255, 0, 77, 0)) == tx.OpenError());
+
+        osctap::detail::SocketReceiveMultiplexer<osctap::detail::Implementation> mux(std::nothrow);
+        CHECK(mux.OpenError() != nullptr
+              && std::strcmp(mux.OpenError(), "creation of asynchronous break pipes failed") == 0);
+        CHECK(mux.TryRun() == mux.OpenError());
+        mux.AsynchronousBreak(); // no pipe to write to -- must not crash
+
+        osctap::UdpListeningReceiveSocket rx(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener, std::nothrow);
+        CHECK(rx.OpenError() != nullptr);
+        CHECK(rx.TryRun() == rx.OpenError());
+    }
+
+    // A socket whose descriptor is >= FD_SETSIZE cannot go in select()'s fd_set:
+    // FD_SET on it writes out of bounds. TryRun() must refuse it.
+    void TestUdpDescriptorAboveFdSetSize() {
+        CountingListener  listener;
+        ScopedNoFileLimit limit(FD_SETSIZE + 64);
+        if (!limit.ok) {
+            std::printf("  (FD_SETSIZE check skipped: cannot raise RLIMIT_NOFILE above FD_SETSIZE)\n");
+            return;
+        }
+        DescriptorFiller filler;
+        filler.FillUntil(FD_SETSIZE - 1); // the next descriptor is >= FD_SETSIZE
+
+        osctap::UdpListeningReceiveSocket rx(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener, std::nothrow);
+        if (const char* err = rx.OpenError()) {
+            std::printf("  (FD_SETSIZE check skipped: %s)\n", err);
+            return;
+        }
+        const char* err = rx.TryRun(); // must return at once, not block or corrupt memory
+        CHECK(err != nullptr && std::strstr(err, "FD_SETSIZE") != nullptr);
     }
 
     // --- TCP loopback: malformed frames on the stream before a valid one ------
@@ -304,6 +445,10 @@ int main() {
     TestListenerGate();
     TestUdpLoopback();
     TestTcpLoopback();
+    TestUdpBindConflict();
+    TestUdpMulticastErrors();
+    TestUdpDescriptorExhaustion();
+    TestUdpDescriptorAboveFdSetSize();
     TestMessageMapping();
     TestTcpTrySendAfterPeerCloses();
 

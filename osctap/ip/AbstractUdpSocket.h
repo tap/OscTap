@@ -38,15 +38,42 @@
 #define INCLUDED_OSCTAP_UDPSOCKET_H
 
 #include <cstring> // size_t
+#include <new>     // std::nothrow_t
+#include <stdexcept>
 
 #include "osctap/ip/IpEndpointName.h"
 #include "osctap/ip/NetworkingUtils.h"
+#include "osctap/osc/OscConfig.h" // OSCTAP_THROW
+
+// Error handling
+// --------------
+// Every operation that can fail comes in two forms, sharing one implementation:
+//
+//   * the oscpack-compatible form (constructors, Bind(), Connect(), Run(), ...)
+//     throws std::runtime_error -- or, on a -fno-exceptions build, calls
+//     OSCTAP_THROW's fatal handler (std::abort() by default);
+//   * a non-throwing form for code that must handle failure without exceptions:
+//     the Try*() methods return nullptr on success or a static error string, and
+//     the std::nothrow constructors never throw -- check OpenError() afterwards.
+//
+//       tap::osc::UdpListeningReceiveSocket rx(endpoint, &listener, std::nothrow);
+//       if (const char* err = rx.OpenError()) { /* port busy, no descriptors, ... */ }
+//       else if (const char* err = rx.TryRun()) { /* the receive loop failed */ }
+//
+// The two forms report the same conditions with the same strings. Send(),
+// SendTo() and ReceiveFrom() never throw in either form (errors are ignored, as
+// in oscpack); SetEnableBroadcast() and SetAllowReuse() likewise.
 
 namespace tap::osc {
     class PacketListener;
     class TimerListener;
 
     namespace detail {
+        inline void ThrowIfSocketError(const char* error) {
+            if (error)
+                OSCTAP_THROW(std::runtime_error(error));
+        }
+
         template <typename Impl_T>
         class SocketReceiveMultiplexer {
             typename Impl_T::socket_multiplexer_t impl_;
@@ -55,7 +82,13 @@ namespace tap::osc {
             using implementation_t = Impl_T;
             using udp_socket_t     = typename Impl_T::udp_socket_t;
 
-            SocketReceiveMultiplexer() = default;
+            // Throws if the multiplexer's wake-up mechanism (a pipe / an event) cannot be
+            // created. The std::nothrow form never throws: check OpenError().
+            SocketReceiveMultiplexer() { ThrowIfSocketError(impl_.OpenError()); }
+            explicit SocketReceiveMultiplexer(std::nothrow_t) {}
+
+            // nullptr if the multiplexer is ready, else why it could not be created.
+            const char* OpenError() const { return impl_.OpenError(); }
 
             // only call the attach/detach methods _before_ calling Run
 
@@ -76,9 +109,14 @@ namespace tap::osc {
             }
             void DetachPeriodicTimerListener(TimerListener* listener) { impl_.DetachPeriodicTimerListener(listener); }
 
-            void Run() { impl_.Run(); }     // loop and block processing messages indefinitely
-            void Break() { impl_.Break(); } // call this from a listener to exit once the listener returns
-            void AsynchronousBreak() {
+            // Loop and block processing messages until Break()/AsynchronousBreak().
+            // TryRun() returns nullptr when stopped that way, or an error string if the
+            // loop could not start or failed (setup errors are reported before a pending
+            // Break() is consumed). Run() throws instead.
+            const char* TryRun() { return impl_.TryRun(); }
+            void        Run() { ThrowIfSocketError(impl_.TryRun()); }
+            void        Break() { impl_.Break(); } // call this from a listener to exit once the listener returns
+            void        AsynchronousBreak() {
                 impl_.AsynchronousBreak();
             } // call this from another thread or signal handler to exit the Run() state
         };
@@ -87,15 +125,25 @@ namespace tap::osc {
         class UdpSocket {
           protected:
             typename Impl_T::udp_socket_t impl_;
+            const char*                   setupError_ = nullptr; // set by the nothrow convenience ctors
 
           public:
             using implementation_t = typename Impl_T::udp_socket_t;
 
-            // Ctor throws std::runtime_error if there's a problem
-            // initializing the socket. With exceptions disabled every socket
-            // error (here and in the posix/win32 backends) goes to OSCTAP_THROW's
-            // fatal handler instead -- by default std::abort(); see OscConfig.h.
-            UdpSocket() = default;
+            // Throws std::runtime_error if the socket cannot be created (see "Error
+            // handling" above). The std::nothrow form never throws: check OpenError().
+            UdpSocket() { ThrowIfSocketError(impl_.OpenError()); }
+            explicit UdpSocket(std::nothrow_t) {}
+
+            // nullptr if the socket is ready; otherwise why the socket could not be
+            // created -- or, for the std::nothrow constructors of the convenience classes
+            // below, why it could not be bound/connected. Every Try*() on a socket that
+            // could not be created returns the same string.
+            const char* OpenError() const {
+                if (const char* err = impl_.OpenError())
+                    return err;
+                return setupError_;
+            }
 
             int LocalPort() const { return impl_.LocalPort(); }
 
@@ -118,9 +166,17 @@ namespace tap::osc {
             // IpEndpointName and the default interface is used. Closing the socket leaves
             // any joined groups automatically, so LeaveMulticastGroup() is only needed to
             // stop receiving a group while keeping the socket open.
-            void JoinMulticastGroup(const IpEndpointName& multicastGroup) { impl_.JoinMulticastGroup(multicastGroup); }
+            const char* TryJoinMulticastGroup(const IpEndpointName& multicastGroup) {
+                return impl_.TryJoinMulticastGroup(multicastGroup);
+            }
+            const char* TryLeaveMulticastGroup(const IpEndpointName& multicastGroup) {
+                return impl_.TryLeaveMulticastGroup(multicastGroup);
+            }
+            void JoinMulticastGroup(const IpEndpointName& multicastGroup) {
+                ThrowIfSocketError(TryJoinMulticastGroup(multicastGroup));
+            }
             void LeaveMulticastGroup(const IpEndpointName& multicastGroup) {
-                impl_.LeaveMulticastGroup(multicastGroup);
+                ThrowIfSocketError(TryLeaveMulticastGroup(multicastGroup));
             }
 
             // The socket is created in an unbound, unconnected state
@@ -131,13 +187,19 @@ namespace tap::osc {
             // using Bind().
 
             // Retrieve the local endpoint name when sending to 'to'
+            const char* TryLocalEndpointFor(const IpEndpointName& remoteEndpoint, IpEndpointName& localEndpoint) const {
+                return impl_.TryLocalEndpointFor(remoteEndpoint, localEndpoint);
+            }
             IpEndpointName LocalEndpointFor(const IpEndpointName& remoteEndpoint) const {
-                return impl_.LocalEndpointFor(remoteEndpoint);
+                IpEndpointName localEndpoint;
+                ThrowIfSocketError(TryLocalEndpointFor(remoteEndpoint, localEndpoint));
+                return localEndpoint;
             }
 
             // Connect to a remote endpoint which is used as the target
             // for calls to Send()
-            void Connect(const IpEndpointName& remoteEndpoint) { impl_.Connect(remoteEndpoint); }
+            const char* TryConnect(const IpEndpointName& remoteEndpoint) { return impl_.TryConnect(remoteEndpoint); }
+            void Connect(const IpEndpointName& remoteEndpoint) { ThrowIfSocketError(TryConnect(remoteEndpoint)); }
             void Send(const char* data, std::size_t size) { impl_.Send(data, size); }
             void SendTo(const IpEndpointName& remoteEndpoint, const char* data, std::size_t size) {
                 impl_.SendTo(remoteEndpoint, data, size);
@@ -145,8 +207,9 @@ namespace tap::osc {
 
             // Bind a local endpoint to receive incoming data. Endpoint
             // can be 'any' for the system to choose an endpoint
-            void Bind(const IpEndpointName& localEndpoint) { impl_.Bind(localEndpoint); }
-            bool IsBound() const { return impl_.IsBound(); }
+            const char* TryBind(const IpEndpointName& localEndpoint) { return impl_.TryBind(localEndpoint); }
+            void        Bind(const IpEndpointName& localEndpoint) { ThrowIfSocketError(TryBind(localEndpoint)); }
+            bool        IsBound() const { return impl_.IsBound(); }
 
             std::size_t ReceiveFrom(IpEndpointName& remoteEndpoint, char* data, std::size_t size) {
                 return impl_.ReceiveFrom(remoteEndpoint, data, size);
@@ -157,16 +220,27 @@ namespace tap::osc {
         // they just call Connect and/or Bind in the ctor.
         // note that you can still use a receive socket
         // for transmitting etc
+        //
+        // Each has a std::nothrow constructor that never throws: if the socket cannot
+        // be created or connected/bound, OpenError() says why.
         template <typename Impl_T>
         class UdpTransmitSocket : public UdpSocket<Impl_T> {
           public:
             UdpTransmitSocket(const IpEndpointName& remoteEndpoint) { this->Connect(remoteEndpoint); }
+            UdpTransmitSocket(const IpEndpointName& remoteEndpoint, std::nothrow_t)
+                : UdpSocket<Impl_T>(std::nothrow) {
+                this->setupError_ = this->TryConnect(remoteEndpoint);
+            }
         };
 
         template <typename Impl_T>
         class UdpReceiveSocket : public UdpSocket<Impl_T> {
           public:
             UdpReceiveSocket(const IpEndpointName& localEndpoint) { this->Bind(localEndpoint); }
+            UdpReceiveSocket(const IpEndpointName& localEndpoint, std::nothrow_t)
+                : UdpSocket<Impl_T>(std::nothrow) {
+                this->setupError_ = this->TryBind(localEndpoint);
+            }
         };
 
         // UdpListeningReceiveSocket provides a simple way to bind one listener
@@ -184,10 +258,27 @@ namespace tap::osc {
                 mux_.AttachSocketListener(&this->impl_, listener_);
             }
 
+            // Never throws. OpenError() reports a failure to create the socket or the
+            // multiplexer, or to bind; TryRun() then returns that error without running.
+            UdpListeningReceiveSocket(const IpEndpointName& localEndpoint, PacketListener* listener, std::nothrow_t)
+                : UdpSocket<Impl_T>(std::nothrow)
+                , mux_(std::nothrow)
+                , listener_(listener) {
+                this->setupError_ = mux_.OpenError();
+                if (!this->setupError_)
+                    this->setupError_ = this->TryBind(localEndpoint);
+                mux_.AttachSocketListener(&this->impl_, listener_);
+            }
+
             ~UdpListeningReceiveSocket() { mux_.DetachSocketListener(&this->impl_, listener_); }
 
             // see SocketReceiveMultiplexer above for the behaviour of these methods...
-            void Run() { mux_.Run(); }
+            const char* TryRun() {
+                if (const char* err = this->OpenError())
+                    return err;
+                return mux_.TryRun();
+            }
+            void Run() { ThrowIfSocketError(TryRun()); }
             void Break() { mux_.Break(); }
             void AsynchronousBreak() { mux_.AsynchronousBreak(); }
         };
