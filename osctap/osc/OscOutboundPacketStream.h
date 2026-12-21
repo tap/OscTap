@@ -41,6 +41,7 @@
 #include <cstddef> // ptrdiff_t
 #include <cstring> // size_t
 #include <cstring> // memcpy, memmove, strcpy, strlen
+#include <new>     // std::nothrow_t
 #ifndef OSCTAP_FREESTANDING
 #include <iostream>
 #include <string> // std::string operator<< overload (hosted convenience)
@@ -114,7 +115,21 @@ namespace tap::osc {
             assert(sizeof(int64_t) == 8);
             assert(sizeof(uint64_t) == 8);
         }
+        // Never throws: a write that does not fit, or a misordered Begin/End, records
+        // an error instead -- see Error(). Use this form when exceptions are
+        // disabled and overflow must not be fatal.
+        OutboundPacketStream(char* buffer, std::size_t capacity, std::nothrow_t)
+            : OutboundPacketStream(buffer, capacity) {
+            nothrow_ = true;
+        }
+
         ~OutboundPacketStream() {}
+
+        // std::nothrow streams only: nullptr while every write has succeeded, else the
+        // first error (the text the exception would have carried, e.g. "out of buffer
+        // memory"). Once set, further writes are ignored and IsReady() is false, so a
+        // partly written packet is never mistaken for a complete one; Clear() resets.
+        const char* Error() const { return error_; }
 
         void Clear() {
             typeTagsCurrent_     = end_;
@@ -122,6 +137,7 @@ namespace tap::osc {
             argumentCurrent_     = data_;
             elementSizePtr_      = 0;
             messageIsInProgress_ = false;
+            error_               = nullptr;
         }
 
         std::size_t Capacity() const { return end_ - data_; }
@@ -142,7 +158,7 @@ namespace tap::osc {
 
         // indicates that all messages have been closed with a matching EndMessage
         // and all bundles have been closed with a matching EndBundle
-        bool IsReady() const { return (!IsMessageInProgress() && !IsBundleInProgress()); }
+        bool IsReady() const { return (!error_ && !IsMessageInProgress() && !IsBundleInProgress()); }
 
         bool IsMessageInProgress() const { return messageIsInProgress_; }
         bool IsBundleInProgress() const { return (elementSizePtr_ != 0); }
@@ -152,9 +168,10 @@ namespace tap::osc {
 
         OutboundPacketStream& operator<<(BundleInitiator rhs) {
             if (IsMessageInProgress())
-                OSCTAP_THROW(MessageInProgressException());
+                return Fail(MessageInProgressException());
 
-            CheckForAvailableBundleSpace();
+            if (!CheckForAvailableBundleSpace())
+                return *this;
 
             messageCursor_ = BeginElement(messageCursor_);
 
@@ -169,11 +186,13 @@ namespace tap::osc {
 
         OutboundPacketStream& operator<<(BundleTerminator rhs) {
             (void)rhs;
+            if (error_)
+                return *this;
 
             if (!IsBundleInProgress())
-                OSCTAP_THROW(BundleNotInProgressException());
+                return Fail(BundleNotInProgressException());
             if (IsMessageInProgress())
-                OSCTAP_THROW(MessageInProgressException());
+                return Fail(MessageInProgressException());
 
             EndElement(messageCursor_);
 
@@ -182,10 +201,11 @@ namespace tap::osc {
 
         OutboundPacketStream& operator<<(BeginMessage rhs) {
             if (IsMessageInProgress())
-                OSCTAP_THROW(MessageInProgressException());
+                return Fail(MessageInProgressException());
 
             std::size_t rhsLength = std::strlen(rhs.addressPattern);
-            CheckForAvailableMessageSpace(rhsLength);
+            if (!CheckForAvailableMessageSpace(rhsLength))
+                return *this;
 
             messageCursor_ = BeginElement(messageCursor_);
 
@@ -210,9 +230,10 @@ namespace tap::osc {
         }
         OutboundPacketStream& operator<<(BeginMessageN rhs) {
             if (IsMessageInProgress())
-                OSCTAP_THROW(MessageInProgressException());
+                return Fail(MessageInProgressException());
 
-            CheckForAvailableMessageSpace(rhs.addressPattern.size());
+            if (!CheckForAvailableMessageSpace(rhs.addressPattern.size()))
+                return *this;
 
             messageCursor_ = BeginElement(messageCursor_);
 
@@ -237,9 +258,11 @@ namespace tap::osc {
         }
         OutboundPacketStream& operator<<(MessageTerminator rhs) {
             (void)rhs;
+            if (error_)
+                return *this;
 
             if (!IsMessageInProgress())
-                OSCTAP_THROW(MessageNotInProgressException());
+                return Fail(MessageNotInProgressException());
 
             std::size_t typeTagsCount = end_ - typeTagsCurrent_;
 
@@ -286,7 +309,8 @@ namespace tap::osc {
         }
 
         OutboundPacketStream& operator<<(bool rhs) {
-            CheckForAvailableArgumentSpace(0);
+            if (!CheckForAvailableArgumentSpace(0))
+                return *this;
 
             *(--typeTagsCurrent_) = (char)((rhs) ? TRUE_TYPE_TAG : FALSE_TYPE_TAG);
 
@@ -295,7 +319,8 @@ namespace tap::osc {
 
         OutboundPacketStream& operator<<(InfinitumType rhs) {
             (void)rhs;
-            CheckForAvailableArgumentSpace(0);
+            if (!CheckForAvailableArgumentSpace(0))
+                return *this;
 
             *(--typeTagsCurrent_) = INFINITUM_TYPE_TAG;
 
@@ -304,7 +329,8 @@ namespace tap::osc {
 
         OutboundPacketStream& operator<<(NilType rhs) {
             (void)rhs;
-            CheckForAvailableArgumentSpace(0);
+            if (!CheckForAvailableArgumentSpace(0))
+                return *this;
 
             *(--typeTagsCurrent_) = NIL_TYPE_TAG;
 
@@ -312,7 +338,8 @@ namespace tap::osc {
         }
 
         OutboundPacketStream& operator<<(int32_t rhs) {
-            CheckForAvailableArgumentSpace(4);
+            if (!CheckForAvailableArgumentSpace(4))
+                return *this;
 
             *(--typeTagsCurrent_) = INT32_TYPE_TAG;
             FromInt32(argumentCurrent_, rhs);
@@ -322,7 +349,8 @@ namespace tap::osc {
         }
 
         OutboundPacketStream& operator<<(float rhs) {
-            CheckForAvailableArgumentSpace(4);
+            if (!CheckForAvailableArgumentSpace(4))
+                return *this;
 
             *(--typeTagsCurrent_) = FLOAT_TYPE_TAG;
             FromUInt32(argumentCurrent_, BitCast<uint32_t>(rhs));
@@ -331,7 +359,8 @@ namespace tap::osc {
             return *this;
         }
         OutboundPacketStream& operator<<(char rhs) {
-            CheckForAvailableArgumentSpace(4);
+            if (!CheckForAvailableArgumentSpace(4))
+                return *this;
 
             *(--typeTagsCurrent_) = CHAR_TYPE_TAG;
             FromInt32(argumentCurrent_, rhs);
@@ -341,7 +370,8 @@ namespace tap::osc {
         }
 
         OutboundPacketStream& operator<<(const RgbaColor& rhs) {
-            CheckForAvailableArgumentSpace(4);
+            if (!CheckForAvailableArgumentSpace(4))
+                return *this;
 
             *(--typeTagsCurrent_) = RGBA_COLOR_TYPE_TAG;
             FromUInt32(argumentCurrent_, rhs);
@@ -351,7 +381,8 @@ namespace tap::osc {
         }
 
         OutboundPacketStream& operator<<(const MidiMessage& rhs) {
-            CheckForAvailableArgumentSpace(4);
+            if (!CheckForAvailableArgumentSpace(4))
+                return *this;
 
             *(--typeTagsCurrent_) = MIDI_MESSAGE_TYPE_TAG;
             FromUInt32(argumentCurrent_, rhs);
@@ -361,7 +392,8 @@ namespace tap::osc {
         }
 
         OutboundPacketStream& operator<<(int64_t rhs) {
-            CheckForAvailableArgumentSpace(8);
+            if (!CheckForAvailableArgumentSpace(8))
+                return *this;
 
             *(--typeTagsCurrent_) = INT64_TYPE_TAG;
             FromInt64(argumentCurrent_, rhs);
@@ -371,7 +403,8 @@ namespace tap::osc {
         }
 
         OutboundPacketStream& operator<<(const TimeTag& rhs) {
-            CheckForAvailableArgumentSpace(8);
+            if (!CheckForAvailableArgumentSpace(8))
+                return *this;
 
             *(--typeTagsCurrent_) = TIME_TAG_TYPE_TAG;
             FromUInt64(argumentCurrent_, rhs);
@@ -381,7 +414,8 @@ namespace tap::osc {
         }
 
         OutboundPacketStream& operator<<(double rhs) {
-            CheckForAvailableArgumentSpace(8);
+            if (!CheckForAvailableArgumentSpace(8))
+                return *this;
 
             *(--typeTagsCurrent_) = DOUBLE_TYPE_TAG;
             FromUInt64(argumentCurrent_, BitCast<uint64_t>(rhs));
@@ -391,7 +425,8 @@ namespace tap::osc {
         }
 
         OutboundPacketStream& operator<<(tap::osc::string_view rhs) {
-            CheckForAvailableArgumentSpace(RoundUp4(static_cast<uint32_t>(rhs.size() + 1)));
+            if (!CheckForAvailableArgumentSpace(RoundUp4(static_cast<uint32_t>(rhs.size() + 1))))
+                return *this;
 
             *(--typeTagsCurrent_) = STRING_TYPE_TAG;
             if (!rhs.empty())
@@ -433,7 +468,8 @@ namespace tap::osc {
 
         template <int N>
         OutboundPacketStream& operator<<(const char (&ref)[N]) {
-            CheckForAvailableArgumentSpace(RoundUp4(N));
+            if (!CheckForAvailableArgumentSpace(RoundUp4(N)))
+                return *this;
 
             *(--typeTagsCurrent_) = STRING_TYPE_TAG;
             std::memcpy(argumentCurrent_, ref, N);
@@ -450,7 +486,8 @@ namespace tap::osc {
         }
 
         OutboundPacketStream& operator<<(const Symbol& rhs) {
-            CheckForAvailableArgumentSpace(RoundUp4(static_cast<uint32_t>(std::strlen(rhs) + 1)));
+            if (!CheckForAvailableArgumentSpace(RoundUp4(static_cast<uint32_t>(std::strlen(rhs) + 1))))
+                return *this;
 
             *(--typeTagsCurrent_) = SYMBOL_TYPE_TAG;
             std::size_t rhsLength = std::strlen(rhs);
@@ -470,7 +507,8 @@ namespace tap::osc {
         }
 
         OutboundPacketStream& operator<<(const Blob& rhs) {
-            CheckForAvailableArgumentSpace(4 + RoundUp4(rhs.size));
+            if (!CheckForAvailableArgumentSpace(4 + RoundUp4(rhs.size)))
+                return *this;
 
             *(--typeTagsCurrent_) = BLOB_TYPE_TAG;
             FromUInt32(argumentCurrent_, rhs.size);
@@ -491,7 +529,8 @@ namespace tap::osc {
 
         OutboundPacketStream& operator<<(const ArrayInitiator& rhs) {
             (void)rhs;
-            CheckForAvailableArgumentSpace(0);
+            if (!CheckForAvailableArgumentSpace(0))
+                return *this;
 
             *(--typeTagsCurrent_) = ARRAY_BEGIN_TYPE_TAG;
 
@@ -500,7 +539,8 @@ namespace tap::osc {
 
         OutboundPacketStream& operator<<(const ArrayTerminator& rhs) {
             (void)rhs;
-            CheckForAvailableArgumentSpace(0);
+            if (!CheckForAvailableArgumentSpace(0))
+                return *this;
 
             *(--typeTagsCurrent_) = ARRAY_END_TYPE_TAG;
 
@@ -554,27 +594,57 @@ namespace tap::osc {
         }
 
         bool ElementSizeSlotRequired() const { return (elementSizePtr_ != 0); }
-        void CheckForAvailableBundleSpace() {
+        // Report a usage or capacity error: throw it (or, with exceptions disabled,
+        // reach OSCTAP_THROW's fatal handler) -- unless the stream was constructed
+        // with std::nothrow, where the first error is recorded instead and every
+        // later write becomes a no-op until Clear().
+        template <typename E>
+        OutboundPacketStream& Fail(const E& e) {
+            if (!nothrow_)
+                OSCTAP_THROW(e);
+            if (!error_)
+                error_ = e.what();
+            return *this;
+        }
+
+        // Each returns false (after Fail()) if the write must not proceed: the stream
+        // already failed, or the write would not fit.
+        bool CheckForAvailableBundleSpace() {
+            if (error_)
+                return false;
             std::size_t required = Size() + ((ElementSizeSlotRequired()) ? 4 : 0) + 16;
 
-            if (required > Capacity())
-                OSCTAP_THROW(OutOfBufferMemoryException());
+            if (required > Capacity()) {
+                Fail(OutOfBufferMemoryException());
+                return false;
+            }
+            return true;
         }
-        void CheckForAvailableMessageSpace(std::size_t addressPatternSize) {
+        bool CheckForAvailableMessageSpace(std::size_t addressPatternSize) {
+            if (error_)
+                return false;
             // plus 4 for at least four bytes of type tag
             std::size_t required = Size() + ((ElementSizeSlotRequired()) ? 4 : 0)
                                    + RoundUp4(static_cast<uint32_t>(addressPatternSize + 1)) + 4;
 
-            if (required > Capacity())
-                OSCTAP_THROW(OutOfBufferMemoryException());
+            if (required > Capacity()) {
+                Fail(OutOfBufferMemoryException());
+                return false;
+            }
+            return true;
         }
-        void CheckForAvailableArgumentSpace(std::size_t argumentLength) {
+        bool CheckForAvailableArgumentSpace(std::size_t argumentLength) {
+            if (error_)
+                return false;
             // plus three for extra type tag, comma and null terminator
             std::size_t required = (argumentCurrent_ - data_) + argumentLength
                                    + RoundUp4(static_cast<uint32_t>((end_ - typeTagsCurrent_) + 3));
 
-            if (required > Capacity())
-                OSCTAP_THROW(OutOfBufferMemoryException());
+            if (required > Capacity()) {
+                Fail(OutOfBufferMemoryException());
+                return false;
+            }
+            return true;
         }
 
         char* const data_;
@@ -590,6 +660,9 @@ namespace tap::osc {
         char* elementSizePtr_;
 
         bool messageIsInProgress_;
+
+        bool        nothrow_ = false;   // std::nothrow construction: record errors, don't throw
+        const char* error_   = nullptr; // first recorded error (std::nothrow mode only)
     };
 
 } // namespace tap::osc

@@ -129,6 +129,52 @@ int main() {
         CHECK(listening.TryRun() == listening.OpenError() && listening.OpenError() != nullptr);
     }
 
+    // Background receive loop, throwing form (exceptions on): RunInBackground() /
+    // StopBackground(), and a destructor that joins a still-running loop. Also run
+    // under TSan in CI.
+    {
+        RecordingListener                 bgListener;
+        osctap::UdpListeningReceiveSocket bg(osctap::IpEndpointName(127, 0, 0, 1, 0), &bgListener);
+        bg.RunInBackground();
+        CHECK(bg.IsRunningInBackground());
+        bool threw = false;
+        try {
+            bg.RunInBackground(); // already running
+        }
+        catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+        osctap::UdpTransmitSocket    tx(osctap::IpEndpointName(127, 0, 0, 1, bg.LocalPort()));
+        char                         buf[64];
+        osctap::OutboundPacketStream p(buf, sizeof(buf));
+        p << osctap::BeginMessage("/bg") << (int32_t)7 << osctap::EndMessage();
+        tx.Send(p.Data(), p.Size());
+        for (int i = 0; i < 500 && bgListener.count.load() < 1; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(bg.StopBackground() == nullptr);
+        CHECK(bgListener.count.load() == 1);
+
+        osctap::UdpListeningReceiveSocket scoped(osctap::IpEndpointName(127, 0, 0, 1, 0), &bgListener);
+        scoped.RunInBackground(); // destroyed while running: must stop and join
+    }
+
+    // OutboundPacketStream: the throwing and std::nothrow forms report the same text.
+    {
+        char                         buf[16];
+        std::string                  thrown;
+        osctap::OutboundPacketStream loud(buf, sizeof(buf));
+        try {
+            loud << osctap::BeginMessage("/a-long-address-pattern") << osctap::EndMessage();
+        }
+        catch (const osctap::OutOfBufferMemoryException& e) {
+            thrown = e.what();
+        }
+        osctap::OutboundPacketStream quiet(buf, sizeof(buf), std::nothrow);
+        quiet << osctap::BeginMessage("/a-long-address-pattern") << osctap::EndMessage();
+        CHECK(!thrown.empty() && quiet.Error() != nullptr && thrown == quiet.Error());
+    }
+
     CHECK(listener.count.load() == 3);
     if (listener.addresses.size() == 3) {
         CHECK(listener.addresses[0] == "/u1" && listener.values[0] == 11);

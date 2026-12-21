@@ -365,12 +365,22 @@ namespace tap::osc {
             // Returns nullptr when stopped by Break()/AsynchronousBreak(), else a static error
             // string. Setup problems are reported before the loop starts (and before the
             // stop request is consumed, so a pending Break() still applies to the next run).
-            const char* TryRun() {
+            // Everything TryRun() checks before it starts looping; nullptr if it can run.
+            const char* RunPreconditionError() {
                 if (openError_)
                     return openError_;
                 for (auto i = socketListeners_.begin(); i != socketListeners_.end(); ++i)
                     if (i->second->Socket() == INVALID_SOCKET)
                         return "udp socket not open";
+                // WaitForMultipleObjects() waits on one event per socket plus the break event.
+                if (socketListeners_.size() + 1 > MAXIMUM_WAIT_OBJECTS)
+                    return "too many sockets for WaitForMultipleObjects (MAXIMUM_WAIT_OBJECTS)";
+                return nullptr;
+            }
+
+            const char* TryRun() {
+                if (const char* err = RunPreconditionError())
+                    return err;
 
                 const char* error = nullptr;
 
@@ -482,6 +492,11 @@ namespace tap::osc {
 
             void Break() { break_ = true; }
 
+            // Drop a stop request that no running loop consumed (see
+            // SocketReceiveMultiplexer::StopBackground). A leftover signalled break event
+            // is harmless: the loop wakes, sees break_ is false, and carries on.
+            void ClearBreak() { break_ = false; }
+
             void AsynchronousBreak() {
                 break_ = true;
                 if (breakEvent_ != NULL)
@@ -489,9 +504,53 @@ namespace tap::osc {
             }
         };
 
+        // A joinable thread started without exceptions: CreateThread() reports failure
+        // as a return value, where std::thread would throw (and, built with exceptions
+        // disabled, abort). Used by SocketReceiveMultiplexer::TryRunInBackground().
+        class BackgroundThread {
+            HANDLE thread_     = NULL;
+            void (*fn_)(void*) = nullptr;
+            void* arg_         = nullptr;
+
+            static DWORD WINAPI Entry(LPVOID self) {
+                BackgroundThread* t = static_cast<BackgroundThread*>(self);
+                t->fn_(t->arg_);
+                return 0;
+            }
+
+          public:
+            BackgroundThread()                                   = default;
+            BackgroundThread(const BackgroundThread&)            = delete;
+            BackgroundThread& operator=(const BackgroundThread&) = delete;
+            ~BackgroundThread() { Join(); }
+
+            // Runs fn(arg) on a new thread; nullptr on success, else a static error string.
+            const char* TryStart(void (*fn)(void*), void* arg) {
+                if (thread_ != NULL)
+                    return "background thread already running";
+                fn_     = fn;
+                arg_    = arg;
+                thread_ = CreateThread(NULL, 0, &Entry, this, 0, NULL);
+                if (thread_ == NULL)
+                    return "unable to start background thread";
+                return nullptr;
+            }
+
+            bool IsRunning() const { return thread_ != NULL; }
+
+            void Join() {
+                if (thread_ != NULL) {
+                    WaitForSingleObject(thread_, INFINITE);
+                    CloseHandle(thread_);
+                    thread_ = NULL;
+                }
+            }
+        };
+
         struct Implementation {
             using udp_socket_t         = tap::osc::win32::UdpSocketImplementation;
             using socket_multiplexer_t = tap::osc::win32::SocketReceiveMultiplexerImplementation<udp_socket_t>;
+            using background_thread_t  = tap::osc::win32::BackgroundThread;
         };
     } // namespace win32
 } // namespace tap::osc

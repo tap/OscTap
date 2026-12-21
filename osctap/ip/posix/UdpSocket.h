@@ -372,7 +372,8 @@ namespace tap::osc {
             // Returns nullptr when stopped by Break()/AsynchronousBreak(), else a static error
             // string. Setup problems are reported before the loop starts (and before the
             // stop request is consumed, so a pending Break() still applies to the next run).
-            const char* TryRun() {
+            // Everything TryRun() checks before it starts looping; nullptr if it can run.
+            const char* RunPreconditionError() {
                 if (openError_)
                     return openError_;
                 // select() only handles descriptors below FD_SETSIZE: FD_SET on a larger one
@@ -385,6 +386,12 @@ namespace tap::osc {
                     if (i->second->Socket() >= FD_SETSIZE)
                         return "descriptor too large for select() (FD_SETSIZE)";
                 }
+                return nullptr;
+            }
+
+            const char* TryRun() {
+                if (const char* err = RunPreconditionError())
+                    return err;
 
                 // Consume the stop request on exit rather than discarding it on entry, so a
                 // Break()/AsynchronousBreak() that lands before Run() starts is still honoured
@@ -506,6 +513,11 @@ namespace tap::osc {
 
             void Break() { break_ = true; }
 
+            // Drop a stop request that no running loop consumed (see
+            // SocketReceiveMultiplexer::StopBackground). A leftover wake-up byte in the
+            // pipe is harmless: the loop drains it and carries on while break_ is false.
+            void ClearBreak() { break_ = false; }
+
             void AsynchronousBreak() {
                 break_ = true;
 
@@ -515,9 +527,53 @@ namespace tap::osc {
             }
         };
 
+        // A joinable thread started without exceptions: pthread_create() reports failure
+        // as a return code, where std::thread would throw (and, built with
+        // -fno-exceptions, abort). Used by SocketReceiveMultiplexer::TryRunInBackground().
+        class BackgroundThread {
+            pthread_t thread_{};
+            bool      running_ = false;
+            void (*fn_)(void*) = nullptr;
+            void* arg_         = nullptr;
+
+            static void* Entry(void* self) {
+                BackgroundThread* t = static_cast<BackgroundThread*>(self);
+                t->fn_(t->arg_);
+                return nullptr;
+            }
+
+          public:
+            BackgroundThread()                                   = default;
+            BackgroundThread(const BackgroundThread&)            = delete;
+            BackgroundThread& operator=(const BackgroundThread&) = delete;
+            ~BackgroundThread() { Join(); }
+
+            // Runs fn(arg) on a new thread; nullptr on success, else a static error string.
+            const char* TryStart(void (*fn)(void*), void* arg) {
+                if (running_)
+                    return "background thread already running";
+                fn_  = fn;
+                arg_ = arg;
+                if (pthread_create(&thread_, nullptr, &Entry, this) != 0)
+                    return "unable to start background thread";
+                running_ = true;
+                return nullptr;
+            }
+
+            bool IsRunning() const { return running_; }
+
+            void Join() {
+                if (running_) {
+                    pthread_join(thread_, nullptr);
+                    running_ = false;
+                }
+            }
+        };
+
         struct Implementation {
             using udp_socket_t         = tap::osc::posix::UdpSocketImplementation;
             using socket_multiplexer_t = tap::osc::posix::SocketReceiveMultiplexerImplementation<udp_socket_t>;
+            using background_thread_t  = tap::osc::posix::BackgroundThread;
         };
     } // namespace posix
 

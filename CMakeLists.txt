@@ -40,6 +40,11 @@ add_library(tap::osc ALIAS oscpack)
 target_include_directories(oscpack INTERFACE .)
 if(WIN32)
   target_link_libraries(oscpack INTERFACE ws2_32 winmm)
+else()
+  # TryRunInBackground() starts its receive thread with pthread_create(); older
+  # glibc (< 2.34) needs -pthread for that. Harmless where pthreads is in libc.
+  find_package(Threads REQUIRED)
+  target_link_libraries(oscpack INTERFACE Threads::Threads)
 endif()
 
 if(OSCPACK_BUILD_EXAMPLES)
