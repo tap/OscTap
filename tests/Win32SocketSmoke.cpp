@@ -77,6 +77,19 @@ namespace {
                                                 &listener);
         tcpRx.Run();
         tcpRx.AsynchronousBreak();
+        tcpRx.RunInBackground();
+        tcpRx.StopBackground();
+
+        // Non-throwing TCP API.
+        osctap::TcpTransmitSocket quietTcpTx(ep, std::nothrow);
+        if (quietTcpTx.OpenError() == nullptr)
+            (void)quietTcpTx.TrySend(buf, sizeof(buf));
+        osctap::TcpListeningReceiveSocket quietTcpRx(osctap::IpEndpointName(osctap::IpEndpointName::ANY_ADDRESS, 9003),
+                                                     &listener, std::nothrow);
+        if (quietTcpRx.OpenError() == nullptr && quietTcpRx.TryRunInBackground() == nullptr
+            && quietTcpRx.IsRunningInBackground())
+            (void)quietTcpRx.StopBackground();
+        (void)quietTcpRx.TryRun();
     }
 
 } // namespace

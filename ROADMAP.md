@@ -197,11 +197,18 @@ See [Sanitizer strategy](#sanitizer-strategy) for scope and rationale.
       exhaustion, descriptor above `FD_SETSIZE`, background start/stop/restart, a
       thread that cannot be created, writer overflow and misuse) and `OscUdpTest` (same
       strings from both forms; background loop under TSan).
-- [ ] **Non-throwing TCP socket setup** — the same shape for `TcpTransmitSocket` /
-      `TcpListeningReceiveSocket` (sending already has `TrySend()`). Until then, a TCP
-      socket creation / connect / bind / listen failure is fatal on a `-fno-exceptions`
-      build. (The posix TCP server's `FD_SETSIZE` guard on accepted descriptors, which
-      was remotely triggerable, has landed: such connections are refused.)
+- [x] **Non-throwing TCP socket setup** — *landed.* `TcpTransmitSocket` and
+      `TcpListeningReceiveSocket` have the same shape as UDP: `std::nothrow`
+      constructors + `OpenError()`, `TryRun()`, and `TryRunInBackground()` /
+      `StopBackground()` on a socket-owned thread; the throwing forms are built on
+      them and report the same strings. The posix server also refuses connections
+      whose descriptor is at or above `FD_SETSIZE` (previously a remotely triggerable
+      `fd_set` overflow), and no longer spins at 100% CPU when the process runs out of
+      descriptors: it refuses the pending connection through a spare descriptor, or
+      pauses between `accept()` attempts. Covered by `OscNoExceptionsTest` (busy
+      port, refused connect, descriptor exhaustion, `FD_SETSIZE`, background loop) and
+      `OscTcpTest` (`FD_SETSIZE` refusal, out-of-descriptors CPU check, background
+      loop under TSan and Wine).
 - [x] **aarch64 (Raspberry Pi 5) CI under QEMU** — *landed.* The `aarch64-qemu` CI
       job cross-compiles the suite with `aarch64-linux-gnu-g++` and runs it under
       `qemu-user` (via `CMAKE_CROSSCOMPILING_EMULATOR`), proving the Pi-5-class build

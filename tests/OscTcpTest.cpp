@@ -11,12 +11,18 @@
     Also checks the select() limit: a connection accepted on a descriptor at or
     above FD_SETSIZE is refused (closed) while the server keeps serving, and Run()
     refuses a listening socket above the limit instead of overflowing the fd_set.
+
+    And running out of descriptors: a pending connection that accept() cannot take
+    is refused through the server's spare descriptor, or, without one, the loop
+    pauses instead of spinning on the listening socket, and serves the client once
+    descriptors are free again. Both run the loop with RunInBackground().
 */
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <new> // std::nothrow
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -26,6 +32,7 @@
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/select.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -67,6 +74,65 @@ namespace {
         }                                                                                                              \
     } while (0)
 
+    std::size_t BuildMessage(char* buf, std::size_t cap, const char* address) {
+        osctap::OutboundPacketStream p(buf, cap);
+        p << osctap::BeginMessage(address) << (int32_t)1 << osctap::EndMessage();
+        return p.Size();
+    }
+
+    // Both ways of handling a setup error report the same text.
+    void TestThrowingMatchesNothrow() {
+        RecordingListener listener;
+        int               freePort = 0;
+        {
+            osctap::TcpListeningReceiveSocket gone(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener);
+            freePort = gone.LocalEndpointFor(osctap::IpEndpointName(127, 0, 0, 1, 0)).port;
+        }
+        osctap::TcpTransmitSocket quiet(osctap::IpEndpointName(127, 0, 0, 1, freePort), std::nothrow);
+        CHECK(quiet.OpenError() != nullptr);
+        bool same = false;
+        try {
+            osctap::TcpTransmitSocket loud(osctap::IpEndpointName(127, 0, 0, 1, freePort));
+        }
+        catch (const std::runtime_error& e) {
+            same = quiet.OpenError() && std::strcmp(e.what(), quiet.OpenError()) == 0;
+        }
+        CHECK(same);
+    }
+
+    // The receive loop on a thread the server owns (pthread_create / CreateThread):
+    // start, receive, stop -- twice -- and destroy a server whose loop is running.
+    void TestBackgroundRun() {
+        RecordingListener                 listener;
+        osctap::TcpListeningReceiveSocket server(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener);
+        const int                         port = server.LocalEndpointFor(osctap::IpEndpointName(127, 0, 0, 1, 0)).port;
+        char                              buf[64];
+        for (int round = 1; round <= 2; ++round) {
+            server.RunInBackground();
+            CHECK(server.IsRunningInBackground());
+            bool threw = false;
+            try {
+                server.RunInBackground(); // already running
+            }
+            catch (const std::runtime_error&) {
+                threw = true;
+            }
+            CHECK(threw);
+            osctap::TcpTransmitSocket client(osctap::IpEndpointName(127, 0, 0, 1, port));
+            client.Send(buf, BuildMessage(buf, sizeof(buf), "/bg"));
+            for (int i = 0; i < 500 && listener.count.load() < round; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            CHECK(server.StopBackground() == nullptr);
+            CHECK(!server.IsRunningInBackground());
+        }
+        CHECK(listener.count.load() == 2);
+        {
+            RecordingListener                 other;
+            osctap::TcpListeningReceiveSocket scoped(osctap::IpEndpointName(127, 0, 0, 1, 0), &other);
+            scoped.RunInBackground();
+        } // must stop and join, not hang or crash
+    }
+
 #ifndef _WIN32
     // Opens /dev/null until a descriptor >= `upTo` is open, so the next socket
     // lands at a known number (or until the table is full).
@@ -107,12 +173,6 @@ namespace {
                 setrlimit(RLIMIT_NOFILE, &saved);
         }
     };
-
-    std::size_t BuildMessage(char* buf, std::size_t cap, const char* address) {
-        osctap::OutboundPacketStream p(buf, cap);
-        p << osctap::BeginMessage(address) << (int32_t)1 << osctap::EndMessage();
-        return p.Size();
-    }
 
     // A client can make the server accept() onto a descriptor >= FD_SETSIZE just by
     // connecting while the process has many files open. FD_SET on that descriptor
@@ -181,6 +241,105 @@ namespace {
         CHECK(listener.count.load() == 1);
         CHECK(listener.addresses.size() == 1 && listener.addresses[0] == "/after");
     }
+
+    double ProcessCpuSeconds() {
+        struct timespec ts;
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+        return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+    }
+
+    // CPU the whole process uses while the main thread sleeps for `seconds`: about
+    // zero if the receive loop waits, about `seconds` if it spins.
+    double CpuWhileIdle(double seconds) {
+        const double start = ProcessCpuSeconds();
+        std::this_thread::sleep_for(std::chrono::milliseconds((int)(seconds * 1000)));
+        return ProcessCpuSeconds() - start;
+    }
+
+    void CloseOne(DescriptorFiller& filler) {
+        ::close(filler.fds.back());
+        filler.fds.pop_back();
+    }
+
+    // With every descriptor in use, accept() fails (EMFILE) but the connection stays
+    // queued, so the listening socket stays readable. The loop used to call select()
+    // and accept() again at once, forever, at 100% CPU.
+    void TestOutOfDescriptors() {
+        ScopedNoFileLimit limit(128);
+        if (!limit.ok) {
+            std::printf("  (out-of-descriptors check skipped: cannot set RLIMIT_NOFILE)\n");
+            return;
+        }
+        char        buf[64];
+        std::size_t n;
+
+        // 1. The server holds a spare descriptor: it gives it up for a moment to accept
+        //    the pending connection and refuse it, and keeps serving.
+        {
+            RecordingListener                 listener;
+            osctap::TcpListeningReceiveSocket server(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener);
+            const int port = server.LocalEndpointFor(osctap::IpEndpointName(127, 0, 0, 1, 0)).port;
+            server.RunInBackground();
+
+            DescriptorFiller filler;
+            filler.FillUntil(1 << 30);
+            CloseOne(filler); // room for the client's socket only
+            {
+                osctap::TcpTransmitSocket client(osctap::IpEndpointName(127, 0, 0, 1, port), std::nothrow);
+                CHECK(client.OpenError() == nullptr);
+                n           = BuildMessage(buf, sizeof(buf), "/refused");
+                bool failed = false;
+                for (int i = 0; i < 400 && !failed; ++i) {
+                    failed = client.TrySend(buf, n) != nullptr;
+                    if (!failed)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                CHECK(failed); // refused, not left queued
+            }
+            filler.Release();
+
+            osctap::TcpTransmitSocket ok(osctap::IpEndpointName(127, 0, 0, 1, port));
+            n = BuildMessage(buf, sizeof(buf), "/served");
+            ok.Send(buf, n);
+            for (int i = 0; i < 500 && listener.count.load() < 1; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            CHECK(server.StopBackground() == nullptr);
+            CHECK(listener.addresses.size() == 1 && listener.addresses[0] == "/served");
+        }
+
+        // 2. No spare descriptor (none was free when the server was set up): the loop
+        //    pauses between attempts instead of spinning, and accepts the queued client
+        //    once descriptors are free again -- its message is delivered.
+        {
+            RecordingListener listener;
+            DescriptorFiller  filler;
+            filler.FillUntil(1 << 30);
+            CloseOne(filler); // the break pipe ...
+            CloseOne(filler);
+            CloseOne(filler); // ... and the listening socket; nothing left for the spare
+            osctap::TcpListeningReceiveSocket server(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener);
+            const int port = server.LocalEndpointFor(osctap::IpEndpointName(127, 0, 0, 1, 0)).port;
+            server.RunInBackground();
+
+            CloseOne(filler); // room for the client's socket only
+            osctap::TcpTransmitSocket client(osctap::IpEndpointName(127, 0, 0, 1, port), std::nothrow);
+            CHECK(client.OpenError() == nullptr);
+            n = BuildMessage(buf, sizeof(buf), "/queued");
+            CHECK(client.TrySend(buf, n) == nullptr); // buffered until the server accepts
+
+            const double cpu = CpuWhileIdle(0.5);
+            CHECK(cpu < 0.15); // a spinning loop uses about 0.5 s here
+            if (cpu >= 0.15)
+                std::printf("  receive loop used %.3f s of CPU in 0.5 s while out of descriptors\n", cpu);
+
+            filler.Release();
+            for (int i = 0; i < 500 && listener.count.load() < 1; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            CHECK(server.StopBackground() == nullptr);
+            CHECK(listener.addresses.size() == 1 && listener.addresses[0] == "/queued");
+        }
+    }
+
 #endif // !_WIN32
 
 } // namespace
@@ -283,7 +442,10 @@ int main() {
 
 #ifndef _WIN32
     TestDescriptorAboveFdSetSize();
+    TestOutOfDescriptors();
 #endif
+    TestThrowingMatchesNothrow();
+    TestBackgroundRun();
 
     CHECK(listener.count.load() == 4);
     if (listener.addresses.size() == 4) {
@@ -296,7 +458,7 @@ int main() {
     if (failures == 0)
         std::printf("OscTcpTest: OK (4 packets over TCP, incl. a reassembled 4000-byte message"
 #ifndef _WIN32
-                    "; FD_SETSIZE connections refused"
+                    "; FD_SETSIZE connections refused; no spin when out of descriptors"
 #endif
                     ")\n");
     return failures == 0 ? 0 : 1;
