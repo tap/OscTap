@@ -199,6 +199,12 @@ namespace tap::osc {
             }
 
             void Run() {
+                // select() only handles descriptors below FD_SETSIZE: FD_SET on a larger
+                // one writes past the fd_set. Checked before the break flag is touched, so
+                // a pending Break() survives this error (see issue #30).
+                if (listenSocket_ >= FD_SETSIZE || breakPipe_[0] >= FD_SETSIZE)
+                    OSCTAP_THROW(std::runtime_error("descriptor too large for select() (FD_SETSIZE)\n"));
+
                 // Consume the stop request on exit rather than discarding it on entry, so a
                 // Break()/AsynchronousBreak() that lands before Run() starts is still honoured
                 // (otherwise the request is lost and Run() blocks forever -- see issue #30).
@@ -271,6 +277,18 @@ namespace tap::osc {
                 int                conn = ::accept(listenSocket_, (struct sockaddr*)&peerAddr, &len);
                 if (conn == -1)
                     return;
+
+                // select() can only watch descriptors below FD_SETSIZE (typically 1024):
+                // FD_SET on a larger one writes past the fd_set. The descriptor number
+                // depends on how many files the whole process has open, and any client
+                // can connect, so refuse the connection (close it) instead -- the server
+                // keeps serving the connections it has. (The win32 backend applies the
+                // same policy to Winsock's FD_SETSIZE, which bounds the connection count.)
+                if (conn >= FD_SETSIZE) {
+                    ::close(conn);
+                    return;
+                }
+
                 int one = 1;
                 setsockopt(conn, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
                 connections_.emplace(std::piecewise_construct, std::forward_as_tuple(conn),

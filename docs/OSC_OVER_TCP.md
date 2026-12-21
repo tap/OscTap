@@ -117,6 +117,12 @@ Parsing a reassembled packet is the same allocation-free RT read path as for UDP
 - Deferred to a future version: SLIP framing, TLS, WebSocket transport, and an
   `epoll`/`poll` loop for very high connection counts (`select()`/`FD_SETSIZE` is
   fine for a handful of connections).
+- **The `select()` limit is enforced, not overrun.** A connection that would not fit
+  in `select()`'s `fd_set` is accepted and closed at once, and the server keeps
+  serving the others. On POSIX that is a connection whose descriptor number is at or
+  above `FD_SETSIZE` (typically 1024; it depends on how many files the whole process
+  has open). On Windows it is a connection beyond Winsock's `FD_SETSIZE` count
+  (default 64). `Run()` also refuses a listening socket above the limit.
 
 ## Try it (runnable demos)
 

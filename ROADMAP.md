@@ -200,8 +200,8 @@ See [Sanitizer strategy](#sanitizer-strategy) for scope and rationale.
 - [ ] **Non-throwing TCP socket setup** — the same shape for `TcpTransmitSocket` /
       `TcpListeningReceiveSocket` (sending already has `TrySend()`). Until then, a TCP
       socket creation / connect / bind / listen failure is fatal on a `-fno-exceptions`
-      build. The posix TCP server also still needs an `FD_SETSIZE` guard on accepted
-      descriptors (remotely triggerable; see the review on PR #32).
+      build. (The posix TCP server's `FD_SETSIZE` guard on accepted descriptors, which
+      was remotely triggerable, has landed: such connections are refused.)
 - [x] **aarch64 (Raspberry Pi 5) CI under QEMU** — *landed.* The `aarch64-qemu` CI
       job cross-compiles the suite with `aarch64-linux-gnu-g++` and runs it under
       `qemu-user` (via `CMAKE_CROSSCOMPILING_EMULATOR`), proving the Pi-5-class build
