@@ -22,10 +22,12 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32 // the FD_SETSIZE check is POSIX-only (the win32 job also builds this file)
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <unistd.h>
+#endif
 
 #include "osctap/ip/IpEndpointName.h"
 #include "osctap/ip/TcpSocket.h"
@@ -65,6 +67,7 @@ namespace {
         }                                                                                                              \
     } while (0)
 
+#ifndef _WIN32
     // Opens /dev/null until a descriptor >= `upTo` is open, so the next socket
     // lands at a known number (or until the table is full).
     struct DescriptorFiller {
@@ -178,6 +181,7 @@ namespace {
         CHECK(listener.count.load() == 1);
         CHECK(listener.addresses.size() == 1 && listener.addresses[0] == "/after");
     }
+#endif // !_WIN32
 
 } // namespace
 
@@ -277,7 +281,9 @@ int main() {
         delete cli;
     }
 
+#ifndef _WIN32
     TestDescriptorAboveFdSetSize();
+#endif
 
     CHECK(listener.count.load() == 4);
     if (listener.addresses.size() == 4) {
@@ -288,7 +294,10 @@ int main() {
     }
 
     if (failures == 0)
-        std::printf("OscTcpTest: OK (4 packets over TCP, incl. a reassembled 4000-byte message; "
-                    "FD_SETSIZE connections refused)\n");
+        std::printf("OscTcpTest: OK (4 packets over TCP, incl. a reassembled 4000-byte message"
+#ifndef _WIN32
+                    "; FD_SETSIZE connections refused"
+#endif
+                    ")\n");
     return failures == 0 ? 0 : 1;
 }
