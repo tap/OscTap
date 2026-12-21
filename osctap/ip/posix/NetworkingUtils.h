@@ -29,7 +29,9 @@ namespace tap::osc {
         const int err = getaddrinfo(name, nullptr, &hints, &ai);
 
         if (err != 0) {
-            freeaddrinfo(ai);
+            // ai is unspecified on failure; freeaddrinfo(nullptr) crashes on musl.
+            if (ai)
+                freeaddrinfo(ai);
             return 0;
         }
 

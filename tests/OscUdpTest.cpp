@@ -16,6 +16,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -105,6 +107,27 @@ int main() {
 
     if (!sent)
         return 0; // skipped: send path unavailable in this environment
+
+    // Setup errors: the throwing constructor and the std::nothrow one report the same
+    // condition with the same string (one implementation underneath).
+    {
+        osctap::UdpReceiveSocket     holder(osctap::IpEndpointName(127, 0, 0, 1, 0));
+        const osctap::IpEndpointName busy(127, 0, 0, 1, holder.LocalPort());
+
+        std::string thrown;
+        try {
+            osctap::UdpReceiveSocket second(busy);
+        }
+        catch (const std::runtime_error& e) {
+            thrown = e.what();
+        }
+        osctap::UdpReceiveSocket quiet(busy, std::nothrow);
+        CHECK(!thrown.empty());
+        CHECK(quiet.OpenError() != nullptr && thrown == quiet.OpenError());
+
+        osctap::UdpListeningReceiveSocket listening(busy, &listener, std::nothrow);
+        CHECK(listening.TryRun() == listening.OpenError() && listening.OpenError() != nullptr);
+    }
 
     CHECK(listener.count.load() == 3);
     if (listener.addresses.size() == 3) {

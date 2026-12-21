@@ -61,7 +61,6 @@
 #include "osctap/ip/NetworkingUtils.h"
 #include "osctap/ip/PacketListener.h"
 #include "osctap/ip/TimerListener.h"
-#include "osctap/osc/OscConfig.h" // OSCTAP_THROW
 
 typedef int socklen_t;
 
@@ -83,6 +82,9 @@ namespace tap::osc {
                                   (sockAddr.sin_port == 0) ? IpEndpointName::ANY_PORT : ntohs(sockAddr.sin_port));
         }
 
+        // Never throws: a failure to create the socket is recorded (OpenError()) and
+        // every setup operation returns nullptr on success or a static error string.
+        // The throwing API is layered on top in ip/AbstractUdpSocket.h.
         class UdpSocketImplementation {
             bool isBound_;
             bool isConnected_;
@@ -91,20 +93,24 @@ namespace tap::osc {
             struct sockaddr_in connectedAddr_;
             struct sockaddr_in sendToAddr_;
             int                localPort_{};
+            const char*        openError_ = nullptr;
+
+            const char* NotOpenError() const { return openError_ ? openError_ : "udp socket not open"; }
 
           public:
             UdpSocketImplementation()
                 : isBound_(false)
                 , isConnected_(false)
                 , socket_(INVALID_SOCKET) {
-                NetworkInitializer::instance();
-                if ((socket_ = socket(AF_INET, SOCK_DGRAM, 0)) == INVALID_SOCKET) {
-                    OSCTAP_THROW(std::runtime_error("unable to create udp socket\n"));
-                }
-
                 std::memset(&sendToAddr_, 0, sizeof(sendToAddr_));
                 sendToAddr_.sin_family = AF_INET;
+
+                NetworkInitializer::instance();
+                if ((socket_ = socket(AF_INET, SOCK_DGRAM, 0)) == INVALID_SOCKET)
+                    openError_ = "unable to create udp socket";
             }
+
+            const char* OpenError() const { return openError_; }
 
             ~UdpSocketImplementation() {
                 if (socket_ != INVALID_SOCKET)
@@ -125,53 +131,58 @@ namespace tap::osc {
                 setsockopt(socket_, SOL_SOCKET, SO_REUSEADDR, &reuseAddr, sizeof(reuseAddr));
             }
 
-            void JoinMulticastGroup(const IpEndpointName& multicastGroup) {
+            const char* TryJoinMulticastGroup(const IpEndpointName& multicastGroup) {
+                if (socket_ == INVALID_SOCKET)
+                    return NotOpenError();
                 struct ip_mreq mreq;
                 std::memset(&mreq, 0, sizeof(mreq));
                 mreq.imr_multiaddr.s_addr = htonl(multicastGroup.address);
                 mreq.imr_interface.s_addr = INADDR_ANY; // default interface
                 if (setsockopt(socket_, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char*)&mreq, sizeof(mreq))
                     == SOCKET_ERROR)
-                    OSCTAP_THROW(std::runtime_error("unable to join multicast group\n"));
+                    return "unable to join multicast group";
+                return nullptr;
             }
 
-            void LeaveMulticastGroup(const IpEndpointName& multicastGroup) {
+            const char* TryLeaveMulticastGroup(const IpEndpointName& multicastGroup) {
+                if (socket_ == INVALID_SOCKET)
+                    return NotOpenError();
                 struct ip_mreq mreq;
                 std::memset(&mreq, 0, sizeof(mreq));
                 mreq.imr_multiaddr.s_addr = htonl(multicastGroup.address);
                 mreq.imr_interface.s_addr = INADDR_ANY;
                 if (setsockopt(socket_, IPPROTO_IP, IP_DROP_MEMBERSHIP, (const char*)&mreq, sizeof(mreq))
                     == SOCKET_ERROR)
-                    OSCTAP_THROW(std::runtime_error("unable to leave multicast group\n"));
+                    return "unable to leave multicast group";
+                return nullptr;
             }
 
-            IpEndpointName LocalEndpointFor(const IpEndpointName& remoteEndpoint) const {
+            const char* TryLocalEndpointFor(const IpEndpointName& remoteEndpoint, IpEndpointName& localEndpoint) const {
                 assert(isBound_);
+                if (socket_ == INVALID_SOCKET)
+                    return NotOpenError();
 
                 // first connect the socket to the remote server
 
                 struct sockaddr_in connectSockAddr;
                 SockaddrFromIpEndpointName(connectSockAddr, remoteEndpoint);
 
-                if (connect(socket_, (struct sockaddr*)&connectSockAddr, sizeof(connectSockAddr)) < 0) {
-                    OSCTAP_THROW(std::runtime_error("unable to connect udp socket\n"));
-                }
+                if (connect(socket_, (struct sockaddr*)&connectSockAddr, sizeof(connectSockAddr)) < 0)
+                    return "unable to connect udp socket";
 
                 // get the address
 
                 struct sockaddr_in sockAddr;
                 std::memset((char*)&sockAddr, 0, sizeof(sockAddr));
                 socklen_t length = sizeof(sockAddr);
-                if (getsockname(socket_, (struct sockaddr*)&sockAddr, &length) < 0) {
-                    OSCTAP_THROW(std::runtime_error("unable to getsockname\n"));
-                }
+                if (getsockname(socket_, (struct sockaddr*)&sockAddr, &length) < 0)
+                    return "unable to getsockname";
 
                 if (isConnected_) {
                     // reconnect to the connected address
 
-                    if (connect(socket_, (struct sockaddr*)&connectedAddr_, sizeof(connectedAddr_)) < 0) {
-                        OSCTAP_THROW(std::runtime_error("unable to connect udp socket\n"));
-                    }
+                    if (connect(socket_, (struct sockaddr*)&connectedAddr_, sizeof(connectedAddr_)) < 0)
+                        return "unable to connect udp socket";
                 }
                 else {
                     // unconnect from the remote address
@@ -180,20 +191,21 @@ namespace tap::osc {
                     SockaddrFromIpEndpointName(unconnectSockAddr, IpEndpointName());
 
                     if (connect(socket_, (struct sockaddr*)&unconnectSockAddr, sizeof(unconnectSockAddr)) < 0
-                        && WSAGetLastError() != WSAEADDRNOTAVAIL) {
-                        OSCTAP_THROW(std::runtime_error("unable to un-connect udp socket\n"));
-                    }
+                        && WSAGetLastError() != WSAEADDRNOTAVAIL)
+                        return "unable to un-connect udp socket";
                 }
 
-                return IpEndpointNameFromSockaddr(sockAddr);
+                localEndpoint = IpEndpointNameFromSockaddr(sockAddr);
+                return nullptr;
             }
 
-            void Connect(const IpEndpointName& remoteEndpoint) {
+            const char* TryConnect(const IpEndpointName& remoteEndpoint) {
+                if (socket_ == INVALID_SOCKET)
+                    return NotOpenError();
                 SockaddrFromIpEndpointName(connectedAddr_, remoteEndpoint);
 
-                if (connect(socket_, (struct sockaddr*)&connectedAddr_, sizeof(connectedAddr_)) < 0) {
-                    OSCTAP_THROW(std::runtime_error("unable to connect udp socket\n"));
-                }
+                if (connect(socket_, (struct sockaddr*)&connectedAddr_, sizeof(connectedAddr_)) < 0)
+                    return "unable to connect udp socket";
 
                 sockaddr_in local_sock;
                 int         len = sizeof(local_sock);
@@ -202,6 +214,7 @@ namespace tap::osc {
                     localPort_ = ntohs(local_sock.sin_port);
 
                 isConnected_ = true;
+                return nullptr;
             }
 
             int LocalPort() const { return localPort_; }
@@ -219,13 +232,14 @@ namespace tap::osc {
                 sendto(socket_, data, (int)size, 0, (sockaddr*)&sendToAddr_, sizeof(sendToAddr_));
             }
 
-            void Bind(const IpEndpointName& localEndpoint) {
+            const char* TryBind(const IpEndpointName& localEndpoint) {
+                if (socket_ == INVALID_SOCKET)
+                    return NotOpenError();
                 struct sockaddr_in bindSockAddr;
                 SockaddrFromIpEndpointName(bindSockAddr, localEndpoint);
 
-                if (::bind(socket_, (struct sockaddr*)&bindSockAddr, sizeof(bindSockAddr)) < 0) {
-                    OSCTAP_THROW(std::runtime_error("unable to bind udp socket\n"));
-                }
+                if (::bind(socket_, (struct sockaddr*)&bindSockAddr, sizeof(bindSockAddr)) < 0)
+                    return "unable to bind udp socket";
 
                 isBound_ = true;
 
@@ -235,6 +249,7 @@ namespace tap::osc {
                 socklen_t          boundLen = sizeof(boundAddr);
                 if (getsockname(socket_, (struct sockaddr*)&boundAddr, &boundLen) == 0)
                     localPort_ = ntohs(boundAddr.sin_port);
+                return nullptr;
             }
 
             bool IsBound() const { return isBound_; }
@@ -283,7 +298,8 @@ namespace tap::osc {
             std::vector<AttachedTimerListener>                    timerListeners_;
 
             std::atomic_bool break_{false}; // atomic (not volatile): written cross-thread by AsynchronousBreak()
-            HANDLE           breakEvent_;
+            HANDLE           breakEvent_ = NULL;
+            const char*      openError_  = nullptr;
 
             double GetCurrentTimeMs() const {
                 // std::chrono::steady_clock (matches the posix backend): monotonic and 64-bit,
@@ -293,12 +309,21 @@ namespace tap::osc {
             }
 
           public:
+            // Never throws: a CreateEvent() failure is recorded and reported by
+            // OpenError()/TryRun().
             SocketReceiveMultiplexerImplementation() {
                 NetworkInitializer::instance();
                 breakEvent_ = CreateEvent(NULL, FALSE, FALSE, NULL);
+                if (breakEvent_ == NULL)
+                    openError_ = "creation of asynchronous break event failed";
             }
 
-            ~SocketReceiveMultiplexerImplementation() { CloseHandle(breakEvent_); }
+            ~SocketReceiveMultiplexerImplementation() {
+                if (breakEvent_ != NULL)
+                    CloseHandle(breakEvent_);
+            }
+
+            const char* OpenError() const { return openError_; }
 
             void AttachSocketListener(UdpSocket_T* socket, PacketListener* listener) {
                 assert(std::find(socketListeners_.begin(), socketListeners_.end(), std::make_pair(listener, socket))
@@ -337,7 +362,18 @@ namespace tap::osc {
                 timerListeners_.erase(i);
             }
 
-            void Run() {
+            // Returns nullptr when stopped by Break()/AsynchronousBreak(), else a static error
+            // string. Setup problems are reported before the loop starts (and before the
+            // stop request is consumed, so a pending Break() still applies to the next run).
+            const char* TryRun() {
+                if (openError_)
+                    return openError_;
+                for (auto i = socketListeners_.begin(); i != socketListeners_.end(); ++i)
+                    if (i->second->Socket() == INVALID_SOCKET)
+                        return "udp socket not open";
+
+                const char* error = nullptr;
+
                 // Consume the stop request on exit rather than discarding it on entry, so a
                 // Break()/AsynchronousBreak() that lands before Run() starts is still honoured
                 // (otherwise the request is lost and Run() blocks forever -- see issue #30).
@@ -392,6 +428,12 @@ namespace tap::osc {
                         WaitForMultipleObjects((DWORD)socketListeners_.size() + 1, &events[0], FALSE, waitTime);
                     if (break_)
                         break;
+                    if (waitResult == WAIT_FAILED) {
+                        // Without this, waitResult - WAIT_OBJECT_0 would index socketListeners_
+                        // out of range below.
+                        error = "wait for socket events failed";
+                        break;
+                    }
 
                     if (waitResult != WAIT_TIMEOUT) {
                         for (int i = waitResult - WAIT_OBJECT_0; i < (int)socketListeners_.size(); ++i) {
@@ -435,13 +477,15 @@ namespace tap::osc {
                     unsigned long enableNonblocking = 0;
                     ioctlsocket(i->second->Socket(), FIONBIO, &enableNonblocking); // make the socket blocking again
                 }
+                return error;
             }
 
             void Break() { break_ = true; }
 
             void AsynchronousBreak() {
                 break_ = true;
-                SetEvent(breakEvent_);
+                if (breakEvent_ != NULL)
+                    SetEvent(breakEvent_);
             }
         };
 

@@ -145,6 +145,20 @@ Abstract base: `virtual void ProcessPacket(const char* data, int size, const IpE
   (224.0.0.0–239.255.255.255). Closing the socket leaves joined groups automatically.
 - `SocketReceiveMultiplexer` — multiple sockets/timers in one `Run()` loop
   (`AttachSocketListener`, `AttachPeriodicTimerListener`, …).
+- **Without exceptions** — every UDP class has a `std::nothrow` constructor that never
+  throws; check `const char* OpenError()` afterwards (`nullptr` = ready; otherwise why the
+  socket/multiplexer could not be created, bound or connected). Each throwing method has a
+  `const char*` twin returning `nullptr` on success: `TryBind`, `TryConnect`,
+  `TryJoinMulticastGroup`, `TryLeaveMulticastGroup`, `TryLocalEndpointFor(remote, local&)`
+  and `TryRun()` (`nullptr` when stopped by a break, else the error that ended or
+  prevented the loop). Both forms share one implementation and report the same strings.
+  Don't `Send()` on a socket whose `OpenError()` is set (it asserts it is connected).
+
+  ```cpp
+  tap::osc::UdpListeningReceiveSocket rx(endpoint, &listener, std::nothrow);
+  if (const char* err = rx.OpenError()) { /* port busy, out of descriptors, ... */ }
+  else if (const char* err = rx.TryRun()) { /* the receive loop failed */ }
+  ```
 - **Stopping `Run()`** (UDP and TCP alike): `Break()` from a listener/timer callback on the
   `Run()` thread; `AsynchronousBreak()` from another thread or a signal handler. A single
   call is enough. A break requested *before* `Run()` starts is honoured too — the next
@@ -160,11 +174,11 @@ Abstract base: `virtual void ProcessPacket(const char* data, int size, const IpE
 - `TcpListeningReceiveSocket(local, PacketListener*, uint32_t maxFrameSize = 65536)` —
   `Run()`, `Break()`, `AsynchronousBreak()`, `IpEndpointName LocalEndpointFor(requested)`.
   Accepts multiple clients, each deframed independently.
-- **Errors** (UDP and TCP): socket failures (create/bind/connect/send/`select`) throw
-  `std::runtime_error`. With exceptions disabled they go to the `OSCTAP_THROW` fatal
-  handler instead (default `std::abort()`), so on such a build a busy port is fatal.
-  Sending over TCP is the exception: use `TrySend()`, which never throws. Non-throwing
-  setup (`TryBind` and friends) is not provided yet; see ROADMAP.
+- **Errors**: socket failures (create/bind/connect/send/`select`) throw
+  `std::runtime_error`. With exceptions disabled the throwing forms go to the
+  `OSCTAP_THROW` fatal handler instead (default `std::abort()`). UDP has a complete
+  non-throwing API (above). For TCP, only sending has one (`TrySend()`); TCP socket
+  setup still throws, so on a no-exceptions build a busy TCP port is fatal (see ROADMAP).
 
 ---
 
