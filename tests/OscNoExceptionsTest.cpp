@@ -22,7 +22,11 @@
         (Error(), IsReady() false) instead of reaching the fatal handler;
       * MessageMappingOscPacketListener dispatches without RTTI;
       * TcpTransmitSocket::TrySend reports a disconnected peer as an error
-        instead of aborting, and refuses further sends on the broken stream.
+        instead of aborting, and refuses further sends on the broken stream;
+      * the TCP sockets' std::nothrow constructors, TryRun() and
+        TryRunInBackground() report setup failures (busy port, refused connect,
+        descriptor exhaustion, a descriptor too large for select()) as returned
+        errors, and the TCP loop runs on a background thread without std::thread.
 
     OSCTAP_FATAL_HANDLER is routed to TestFatal() below. A fatal error while the
     main thread is setting up or using a socket means the environment forbids
@@ -577,6 +581,123 @@ namespace {
         CHECK(client.TrySend(p.Data(), p.Size()) != nullptr);
     }
 
+    // --- TCP without exceptions: setup errors returned, loop on a background thread
+    void TestTcpNothrow() {
+        CountingListener                  listener;
+        osctap::TcpListeningReceiveSocket server(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener, std::nothrow);
+        if (const char* err = server.OpenError())
+            Skip(err);
+        const int port = server.LocalEndpointFor(osctap::IpEndpointName(127, 0, 0, 1, 0)).port;
+
+        // A second server on the same port: the error is returned, not fatal.
+        {
+            osctap::TcpListeningReceiveSocket busy(osctap::IpEndpointName(127, 0, 0, 1, port), &listener, std::nothrow);
+            CHECK(busy.OpenError() != nullptr && std::strcmp(busy.OpenError(), "unable to bind tcp socket") == 0);
+            CHECK(busy.TryRun() == busy.OpenError()); // returns at once
+            CHECK(busy.TryRunInBackground() == busy.OpenError() && !busy.IsRunningInBackground());
+        }
+
+        // Connecting to a port nobody listens on (a server's port, once it is gone).
+        int freePort = 0;
+        {
+            osctap::TcpListeningReceiveSocket gone(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener, std::nothrow);
+            CHECK(gone.OpenError() == nullptr);
+            freePort = gone.LocalEndpointFor(osctap::IpEndpointName(127, 0, 0, 1, 0)).port;
+        }
+        {
+            osctap::TcpTransmitSocket refused(osctap::IpEndpointName(127, 0, 0, 1, freePort), std::nothrow);
+            CHECK(refused.OpenError() != nullptr
+                  && std::strcmp(refused.OpenError(), "unable to connect tcp socket") == 0);
+            char buf[4] = {0};
+            CHECK(refused.TrySend(buf, sizeof(buf)) == refused.OpenError());
+        }
+
+        char                         buf[64];
+        osctap::OutboundPacketStream p(buf, sizeof(buf), std::nothrow);
+        p << osctap::BeginMessage("/tcpbg") << (int32_t)7 << osctap::EndMessage();
+        CHECK(p.IsReady());
+
+        // Start, receive, stop -- twice, so a stop leaves no stray stop request behind.
+        for (int round = 1; round <= 2; ++round) {
+            CHECK(server.TryRunInBackground() == nullptr);
+            CHECK(server.IsRunningInBackground());
+            CHECK(server.TryRunInBackground() != nullptr); // already running
+            osctap::TcpTransmitSocket client(osctap::IpEndpointName(127, 0, 0, 1, port), std::nothrow);
+            if (const char* err = client.OpenError())
+                Skip(err);
+            CHECK(client.TrySend(p.Data(), p.Size()) == nullptr);
+            CHECK(WaitForCount(listener, round));
+            CHECK(server.StopBackground() == nullptr); // stopped normally
+            CHECK(!server.IsRunningInBackground());
+        }
+        CHECK(server.StopBackground() == nullptr); // nothing running: a no-op
+        CHECK(listener.count.load() == 2 && listener.sum.load() == 14);
+
+        // Destroying a server whose loop is still running stops and joins it first.
+        {
+            osctap::TcpListeningReceiveSocket scoped(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener, std::nothrow);
+            CHECK(scoped.OpenError() == nullptr && scoped.TryRunInBackground() == nullptr);
+        } // must not hang or crash
+    }
+
+    // Descriptor exhaustion: every TCP std::nothrow constructor reports it.
+    void TestTcpDescriptorExhaustion() {
+        CountingListener  listener;
+        ScopedNoFileLimit limit(64);
+        if (!limit.ok) {
+            std::printf("  (TCP descriptor-exhaustion check skipped: cannot set RLIMIT_NOFILE)\n");
+            return;
+        }
+        DescriptorFiller filler;
+        filler.FillUntil(1 << 30);
+
+        osctap::TcpListeningReceiveSocket server(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener, std::nothrow);
+        CHECK(server.OpenError() != nullptr
+              && std::strcmp(server.OpenError(), "creation of asynchronous break pipes failed") == 0);
+        CHECK(server.TryRun() == server.OpenError());
+        CHECK(server.TryRunInBackground() == server.OpenError());
+        server.AsynchronousBreak(); // no pipe to write to -- must not crash
+
+        osctap::TcpTransmitSocket client(osctap::IpEndpointName(127, 0, 0, 1, 9), std::nothrow);
+        CHECK(client.OpenError() != nullptr && std::strcmp(client.OpenError(), "unable to create tcp socket") == 0);
+
+        // Room for the break pipe but not the listening socket: the pipe is released.
+        if (filler.fds.size() >= 2) {
+            ::close(filler.fds.back());
+            filler.fds.pop_back();
+            ::close(filler.fds.back());
+            filler.fds.pop_back();
+            osctap::TcpListeningReceiveSocket partial(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener, std::nothrow);
+            CHECK(partial.OpenError() != nullptr
+                  && std::strcmp(partial.OpenError(), "unable to create tcp socket") == 0);
+            // Both pipe descriptors were closed again: exactly two can be opened.
+            const std::size_t before = filler.fds.size();
+            filler.FillUntil(1 << 30);
+            CHECK(filler.fds.size() == before + 2);
+        }
+    }
+
+    // A listening socket select() cannot watch: refused, not overrun.
+    void TestTcpDescriptorAboveFdSetSize() {
+        CountingListener  listener;
+        ScopedNoFileLimit limit(FD_SETSIZE + 64);
+        if (!limit.ok) {
+            std::printf("  (TCP FD_SETSIZE check skipped: cannot raise RLIMIT_NOFILE above FD_SETSIZE)\n");
+            return;
+        }
+        DescriptorFiller filler;
+        filler.FillUntil(FD_SETSIZE - 1);
+
+        osctap::TcpListeningReceiveSocket server(osctap::IpEndpointName(127, 0, 0, 1, 0), &listener, std::nothrow);
+        if (const char* err = server.OpenError()) {
+            std::printf("  (TCP FD_SETSIZE check skipped: %s)\n", err);
+            return;
+        }
+        const char* err = server.TryRun(); // must return at once, not block or corrupt memory
+        CHECK(err != nullptr && std::strstr(err, "FD_SETSIZE") != nullptr);
+        CHECK(server.TryRunInBackground() == err && !server.IsRunningInBackground());
+    }
+
 } // namespace
 
 int main() {
@@ -596,10 +717,13 @@ int main() {
     TestNothrowPacketWriter();
     TestMessageMapping();
     TestTcpTrySendAfterPeerCloses();
+    TestTcpNothrow();
+    TestTcpDescriptorExhaustion();
+    TestTcpDescriptorAboveFdSetSize();
 
     if (failures == 0)
         std::printf("OscNoExceptionsTest: OK (malformed packets dropped directly and over UDP/TCP; "
-                    "RTTI-free mapping; TrySend survives a closed peer; nothrow UDP setup, background "
-                    "thread and packet writer)\n");
+                    "RTTI-free mapping; TrySend survives a closed peer; nothrow UDP and TCP setup, "
+                    "background threads and packet writer)\n");
     return failures == 0 ? 0 : 1;
 }

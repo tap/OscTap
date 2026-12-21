@@ -190,6 +190,9 @@ Abstract base: `virtual void ProcessPacket(const char* data, int size, const IpE
   // ... the loop receives on its own thread ...
   if (const char* err = rx.StopBackground())     { /* the loop had failed */ }
   ```
+- **Errors** (UDP and TCP alike): the throwing forms throw `std::runtime_error`; with
+  exceptions disabled they go to the `OSCTAP_THROW` fatal handler instead (default
+  `std::abort()`), so a no-exceptions program uses the `std::nothrow` / `Try*()` forms.
 - **Stopping `Run()`** (UDP and TCP alike): `Break()` from a listener/timer callback on the
   `Run()` thread; `AsynchronousBreak()` from another thread or a signal handler. A single
   call is enough. A break requested *before* `Run()` starts is honoured too — the next
@@ -205,11 +208,25 @@ Abstract base: `virtual void ProcessPacket(const char* data, int size, const IpE
 - `TcpListeningReceiveSocket(local, PacketListener*, uint32_t maxFrameSize = 65536)` —
   `Run()`, `Break()`, `AsynchronousBreak()`, `IpEndpointName LocalEndpointFor(requested)`.
   Accepts multiple clients, each deframed independently.
-- **Errors**: socket failures (create/bind/connect/send/`select`) throw
-  `std::runtime_error`. With exceptions disabled the throwing forms go to the
-  `OSCTAP_THROW` fatal handler instead (default `std::abort()`). UDP has a complete
-  non-throwing API (above). For TCP, only sending has one (`TrySend()`); TCP socket
-  setup still throws, so on a no-exceptions build a busy TCP port is fatal (see ROADMAP).
+- **Without exceptions** — the same shape as UDP. `TcpTransmitSocket(remote, std::nothrow)`
+  and `TcpListeningReceiveSocket(local, listener, std::nothrow, maxFrameSize = 65536)` never
+  throw; check `const char* OpenError()` (`nullptr` = connected / listening). On a socket
+  that failed to open, `TrySend()` and `TryRun()` return that error at once. `TryRun()`
+  returns `nullptr` when stopped by a break, else the error that ended or prevented the
+  loop. The server also has `TryRunInBackground()`, `RunInBackground()`,
+  `IsRunningInBackground()` and `StopBackground()`, which behave as the UDP ones (above).
+
+  ```cpp
+  tap::osc::TcpListeningReceiveSocket server(endpoint, &listener, std::nothrow);
+  if (const char* err = server.OpenError())          { /* port busy, out of descriptors, ... */ }
+  else if (const char* err = server.TryRunInBackground()) { /* not running: why */ }
+  ```
+- **Limits**: a connection the `select()` loop cannot watch is accepted and closed at once
+  (POSIX: descriptor number at or above `FD_SETSIZE`; Windows: more than Winsock's
+  `FD_SETSIZE` sockets). When the process runs out of descriptors, the server refuses a
+  pending connection through a spare descriptor it keeps for that, or, if it has none,
+  pauses for 100 ms between attempts rather than spinning; the client is served once
+  descriptors are free.
 
 ---
 

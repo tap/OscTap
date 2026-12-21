@@ -28,10 +28,14 @@
 
 // Reuse the posix socket includes and the SockaddrFromIpEndpointName /
 // IpEndpointNameFromSockaddr helpers defined in the UDP backend.
+#include <atomic>
 #include <cerrno> // errno (don't rely on transitive includes)
 #include <map>
+#include <new> // std::nothrow_t
+#include <stdexcept>
 #include <vector>
 
+#include <fcntl.h>       // open, O_CLOEXEC (the spare descriptor)
 #include <netinet/tcp.h> // TCP_NODELAY
 
 #include "osctap/ip/IpEndpointName.h" // complete type before the helpers below use it
@@ -50,29 +54,20 @@ namespace tap::osc {
         // payload), looping over partial writes (a TCP send() may transfer fewer bytes
         // than requested). TCP_NODELAY is enabled (Nagle off) -- OSC over TCP without it
         // is a classic latency footgun.
+        //
+        // Two ways to handle a failure to create or connect the socket: the plain
+        // constructor throws std::runtime_error (or, with exceptions disabled, reaches
+        // OSCTAP_THROW's fatal handler); the std::nothrow constructor never throws and
+        // reports it through OpenError(), which every TrySend() then returns.
         // ---------------------------------------------------------------------------
         class TcpTransmitSocket {
           public:
             explicit TcpTransmitSocket(const IpEndpointName& remoteEndpoint) {
-                socket_ = ::socket(AF_INET, SOCK_STREAM, 0);
-                if (socket_ == -1)
-                    OSCTAP_THROW(std::runtime_error("unable to create tcp socket\n"));
-
-#ifdef SO_NOSIGPIPE
-                int noSigpipe = 1; // macOS / BSD: suppress SIGPIPE on send to a closed peer
-                setsockopt(socket_, SOL_SOCKET, SO_NOSIGPIPE, &noSigpipe, sizeof(noSigpipe));
-#endif
-                int one = 1;
-                setsockopt(socket_, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-                struct sockaddr_in addr;
-                SockaddrFromIpEndpointName(addr, remoteEndpoint);
-                if (::connect(socket_, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-                    ::close(socket_);
-                    socket_ = -1;
-                    OSCTAP_THROW(std::runtime_error("unable to connect tcp socket\n"));
-                }
+                if (const char* err = Open(remoteEndpoint))
+                    OSCTAP_THROW(std::runtime_error(err));
             }
+
+            TcpTransmitSocket(const IpEndpointName& remoteEndpoint, std::nothrow_t) { (void)Open(remoteEndpoint); }
 
             ~TcpTransmitSocket() {
                 if (socket_ != -1)
@@ -81,6 +76,9 @@ namespace tap::osc {
 
             TcpTransmitSocket(const TcpTransmitSocket&)            = delete;
             TcpTransmitSocket& operator=(const TcpTransmitSocket&) = delete;
+
+            // nullptr if the socket is connected, else why it could not be.
+            const char* OpenError() const { return openError_; }
 
             // Send one complete OSC packet, length-prefixed. Blocks until fully written.
             // Returns nullptr on success, else a static error string -- never throws, so a
@@ -91,6 +89,8 @@ namespace tap::osc {
             // stream's framing for good: the socket is then marked broken and every later
             // TrySend()/Send() fails at once. Reconnect with a new TcpTransmitSocket.
             const char* TrySend(const char* data, std::size_t size) {
+                if (openError_)
+                    return openError_;
                 if (broken_)
                     return "tcp connection broken by an earlier send failure";
                 char header[OSC_STREAM_FRAME_HEADER_SIZE];
@@ -112,6 +112,28 @@ namespace tap::osc {
             int Socket() const { return socket_; }
 
           private:
+            const char* Open(const IpEndpointName& remoteEndpoint) {
+                socket_ = ::socket(AF_INET, SOCK_STREAM, 0);
+                if (socket_ == -1)
+                    return openError_ = "unable to create tcp socket";
+
+#ifdef SO_NOSIGPIPE
+                int noSigpipe = 1; // macOS / BSD: suppress SIGPIPE on send to a closed peer
+                setsockopt(socket_, SOL_SOCKET, SO_NOSIGPIPE, &noSigpipe, sizeof(noSigpipe));
+#endif
+                int one = 1;
+                setsockopt(socket_, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+                struct sockaddr_in addr;
+                SockaddrFromIpEndpointName(addr, remoteEndpoint);
+                if (::connect(socket_, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+                    ::close(socket_);
+                    socket_           = -1;
+                    return openError_ = "unable to connect tcp socket";
+                }
+                return nullptr;
+            }
+
             bool SendAll(const char* p, std::size_t n) {
 #ifdef MSG_NOSIGNAL
                 const int flags = MSG_NOSIGNAL; // Linux: don't raise SIGPIPE
@@ -131,12 +153,13 @@ namespace tap::osc {
                 return true;
             }
 
-            int  socket_ = -1;
-            bool broken_ = false;
+            int         socket_    = -1;
+            bool        broken_    = false;
+            const char* openError_ = nullptr;
         };
 
         // ---------------------------------------------------------------------------
-        // TcpListeningReceiveSocket -- listen for OSC-over-TCP clients and dispatch each
+        // TcpListeningReceiveSocket -- accept OSC-over-TCP clients and dispatch each
         // complete packet to a PacketListener.
         //
         // Single-threaded, select()-based, and connection-aware: it accept()s any number
@@ -144,6 +167,13 @@ namespace tap::osc {
         // stream reassembles independently). Run() blocks; Break()/AsynchronousBreak()
         // stop it (the latter via a self-pipe, so it works from another thread or a
         // signal handler -- mirroring the UDP multiplexer).
+        //
+        // Errors, like the UDP sockets: the plain constructor and Run() throw
+        // std::runtime_error (or reach OSCTAP_THROW's fatal handler with exceptions
+        // disabled); the std::nothrow constructor, OpenError() and TryRun() never throw
+        // and return nullptr or a static error string. TryRunInBackground() /
+        // StopBackground() run the loop on a thread the socket owns (pthread_create), so
+        // a thread that cannot be created is a returned error too.
         // ---------------------------------------------------------------------------
         class TcpListeningReceiveSocket {
             struct Connection {
@@ -159,35 +189,27 @@ namespace tap::osc {
                                       uint32_t maxFrameSize = OSC_DEFAULT_MAX_FRAME_SIZE)
                 : listener_(listener)
                 , maxFrameSize_(maxFrameSize) {
-                if (pipe(breakPipe_) != 0)
-                    OSCTAP_THROW(std::runtime_error("creation of asynchronous break pipes failed\n"));
-
-                listenSocket_ = ::socket(AF_INET, SOCK_STREAM, 0);
-                if (listenSocket_ == -1) {
-                    close(breakPipe_[0]);
-                    close(breakPipe_[1]);
-                    OSCTAP_THROW(std::runtime_error("unable to create tcp socket\n"));
-                }
-
-                int reuse = 1;
-                setsockopt(listenSocket_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-
-                struct sockaddr_in addr;
-                SockaddrFromIpEndpointName(addr, localEndpoint);
-                if (::bind(listenSocket_, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-                    Cleanup();
-                    OSCTAP_THROW(std::runtime_error("unable to bind tcp socket\n"));
-                }
-                if (::listen(listenSocket_, SOMAXCONN) < 0) {
-                    Cleanup();
-                    OSCTAP_THROW(std::runtime_error("unable to listen on tcp socket\n"));
-                }
+                if (const char* err = Open(localEndpoint))
+                    OSCTAP_THROW(std::runtime_error(err));
             }
 
-            ~TcpListeningReceiveSocket() { Cleanup(); }
+            TcpListeningReceiveSocket(const IpEndpointName& localEndpoint, PacketListener* listener, std::nothrow_t,
+                                      uint32_t maxFrameSize = OSC_DEFAULT_MAX_FRAME_SIZE)
+                : listener_(listener)
+                , maxFrameSize_(maxFrameSize) {
+                (void)Open(localEndpoint);
+            }
+
+            ~TcpListeningReceiveSocket() {
+                StopBackground(); // before Cleanup(): the loop uses the descriptors
+                Cleanup();
+            }
 
             TcpListeningReceiveSocket(const TcpListeningReceiveSocket&)            = delete;
             TcpListeningReceiveSocket& operator=(const TcpListeningReceiveSocket&) = delete;
+
+            // nullptr if the server is listening, else why it could not be set up.
+            const char* OpenError() const { return openError_; }
 
             // The bound local endpoint (resolves the OS-assigned port when bound to 0).
             IpEndpointName LocalEndpointFor(const IpEndpointName& requested) const {
@@ -198,12 +220,14 @@ namespace tap::osc {
                 return requested;
             }
 
-            void Run() {
-                // select() only handles descriptors below FD_SETSIZE: FD_SET on a larger
-                // one writes past the fd_set. Checked before the break flag is touched, so
-                // a pending Break() survives this error (see issue #30).
-                if (listenSocket_ >= FD_SETSIZE || breakPipe_[0] >= FD_SETSIZE)
-                    OSCTAP_THROW(std::runtime_error("descriptor too large for select() (FD_SETSIZE)\n"));
+            // Runs the receive loop until Break()/AsynchronousBreak(). Returns nullptr
+            // when stopped by a break, else a static error string (an open error, a
+            // descriptor select() cannot watch, or a failing select()).
+            const char* TryRun() {
+                // Checked before the break flag is touched, so a pending Break() survives
+                // these errors (see issue #30).
+                if (const char* err = RunPreconditionError())
+                    return err;
 
                 // Consume the stop request on exit rather than discarding it on entry, so a
                 // Break()/AsynchronousBreak() that lands before Run() starts is still honoured
@@ -214,11 +238,13 @@ namespace tap::osc {
                     ~ClearBreakOnExit() { flag = false; }
                 } clearBreakOnExit{break_};
                 char buf[4096];
+                bool acceptPaused = false;
 
                 while (!break_) {
                     fd_set readfds;
                     FD_ZERO(&readfds);
-                    FD_SET(listenSocket_, &readfds);
+                    if (!acceptPaused)
+                        FD_SET(listenSocket_, &readfds);
                     FD_SET(breakPipe_[0], &readfds);
                     int fdmax = listenSocket_ > breakPipe_[0] ? listenSocket_ : breakPipe_[0];
                     for (const auto& kv : connections_) {
@@ -227,24 +253,29 @@ namespace tap::osc {
                             fdmax = kv.first;
                     }
 
-                    if (select(fdmax + 1, &readfds, 0, 0, 0) < 0) {
+                    // While accept() is failing, wait a little before trying again instead
+                    // of spinning on a listening socket that stays readable.
+                    struct timeval retry = {0, kAcceptRetryMicroseconds};
+                    const int      r     = select(fdmax + 1, &readfds, 0, 0, acceptPaused ? &retry : 0);
+                    acceptPaused         = false;
+                    if (r < 0) {
                         if (break_)
                             break;
                         if (errno == EINTR)
                             continue;
-                        OSCTAP_THROW(std::runtime_error("select failed\n"));
+                        return "select failed";
                     }
 
                     if (FD_ISSET(breakPipe_[0], &readfds)) {
                         char    c;
-                        ssize_t r = read(breakPipe_[0], &c, 1);
-                        (void)r;
+                        ssize_t n = read(breakPipe_[0], &c, 1);
+                        (void)n;
                     }
                     if (break_)
                         break;
 
                     if (FD_ISSET(listenSocket_, &readfds))
-                        AcceptConnection();
+                        acceptPaused = !AcceptConnection();
 
                     // Collect ready connection fds first; processing may erase entries.
                     std::vector<int> ready;
@@ -258,25 +289,126 @@ namespace tap::osc {
                             break;
                     }
                 }
+                return nullptr;
+            }
+
+            // Throwing form of TryRun().
+            void Run() {
+                if (const char* err = TryRun())
+                    OSCTAP_THROW(std::runtime_error(err));
+            }
+
+            // Runs the receive loop on a thread this socket owns. Returns nullptr once the
+            // loop is running, else why it is not (setup errors are checked first, then
+            // thread creation -- where std::thread would throw, or abort without
+            // exceptions). Listeners then run on that thread. Never throws.
+            const char* TryRunInBackground() {
+                if (thread_.IsRunning())
+                    return "background thread already running";
+                if (const char* err = RunPreconditionError())
+                    return err;
+                backgroundResult_ = nullptr;
+                return thread_.TryStart(&RunOnBackgroundThread, this);
+            }
+            void RunInBackground() {
+                if (const char* err = TryRunInBackground())
+                    OSCTAP_THROW(std::runtime_error(err));
+            }
+            bool IsRunningInBackground() const { return thread_.IsRunning(); }
+
+            // Stops a loop started by TryRunInBackground() and joins its thread. Returns
+            // the loop's result (nullptr if it was stopped normally, or if none was
+            // running) and leaves no stop request pending, so the loop can be started
+            // again. The destructor calls it. Never throws.
+            const char* StopBackground() {
+                if (!thread_.IsRunning())
+                    return nullptr;
+                AsynchronousBreak();
+                thread_.Join();
+                break_ = false; // in case the loop had already exited on its own
+                return backgroundResult_;
             }
 
             void Break() { break_ = true; }
 
             void AsynchronousBreak() {
-                break_    = true;
-                ssize_t r = write(breakPipe_[1], "!", 1);
-                (void)r;
+                break_ = true;
+                if (breakPipe_[1] != -1) {
+                    ssize_t r = write(breakPipe_[1], "!", 1);
+                    (void)r;
+                }
             }
 
             int Socket() const { return listenSocket_; }
 
           private:
-            void AcceptConnection() {
+            // How long the loop stops watching the listening socket after accept() fails
+            // with an error that would otherwise repeat at once (e.g. out of memory).
+            static constexpr long kAcceptRetryMicroseconds = 100000;
+
+            const char* Open(const IpEndpointName& localEndpoint) {
+                if (pipe(breakPipe_) != 0) {
+                    breakPipe_[0] = breakPipe_[1] = -1;
+                    return openError_             = "creation of asynchronous break pipes failed";
+                }
+
+                listenSocket_ = ::socket(AF_INET, SOCK_STREAM, 0);
+                if (listenSocket_ == -1) {
+                    Cleanup();
+                    return openError_ = "unable to create tcp socket";
+                }
+
+                int reuse = 1;
+                setsockopt(listenSocket_, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+                struct sockaddr_in addr;
+                SockaddrFromIpEndpointName(addr, localEndpoint);
+                if (::bind(listenSocket_, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+                    Cleanup();
+                    return openError_ = "unable to bind tcp socket";
+                }
+                if (::listen(listenSocket_, SOMAXCONN) < 0) {
+                    Cleanup();
+                    return openError_ = "unable to listen on tcp socket";
+                }
+
+                // A spare descriptor, given up for a moment when the process runs out of
+                // descriptors so a pending connection can be accepted and refused (see
+                // RefusePendingConnection). Optional: without it the loop pauses instead.
+                reserveFd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+                return nullptr;
+            }
+
+            const char* RunPreconditionError() const {
+                if (openError_)
+                    return openError_;
+                // select() only handles descriptors below FD_SETSIZE: FD_SET on a larger
+                // one writes past the fd_set.
+                if (listenSocket_ >= FD_SETSIZE || breakPipe_[0] >= FD_SETSIZE)
+                    return "descriptor too large for select() (FD_SETSIZE)";
+                return nullptr;
+            }
+
+            static void RunOnBackgroundThread(void* self) {
+                TcpListeningReceiveSocket* s = static_cast<TcpListeningReceiveSocket*>(self);
+                s->backgroundResult_         = s->TryRun();
+            }
+
+            // Returns false when accept() failed in a way that would repeat at once, so the
+            // caller pauses before trying again.
+            bool AcceptConnection() {
                 struct sockaddr_in peerAddr;
                 socklen_t          len  = sizeof(peerAddr);
                 int                conn = ::accept(listenSocket_, (struct sockaddr*)&peerAddr, &len);
-                if (conn == -1)
-                    return;
+                if (conn == -1) {
+                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED)
+                        return true; // transient, or that client already gave up
+                    // Out of descriptors: the connection stays queued and the listening
+                    // socket stays readable, so select() would return at once, forever.
+                    if ((errno == EMFILE || errno == ENFILE) && RefusePendingConnection())
+                        return true;
+                    return false;
+                }
 
                 // select() can only watch descriptors below FD_SETSIZE (typically 1024):
                 // FD_SET on a larger one writes past the fd_set. The descriptor number
@@ -286,13 +418,28 @@ namespace tap::osc {
                 // same policy to Winsock's FD_SETSIZE, which bounds the connection count.)
                 if (conn >= FD_SETSIZE) {
                     ::close(conn);
-                    return;
+                    return true;
                 }
 
                 int one = 1;
                 setsockopt(conn, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
                 connections_.emplace(std::piecewise_construct, std::forward_as_tuple(conn),
                                      std::forward_as_tuple(IpEndpointNameFromSockaddr(peerAddr), maxFrameSize_));
+                return true;
+            }
+
+            // With no descriptor free, frees the spare one, accepts the pending connection
+            // and closes it at once (the client sees it refused), then takes the spare
+            // back. Returns false if there is no spare or the accept still failed.
+            bool RefusePendingConnection() {
+                if (reserveFd_ == -1)
+                    return false;
+                ::close(reserveFd_);
+                int conn = ::accept(listenSocket_, 0, 0);
+                if (conn != -1)
+                    ::close(conn);
+                reserveFd_ = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+                return conn != -1;
             }
 
             void ServiceConnection(int fd, char* buf, std::size_t bufSize) {
@@ -330,16 +477,28 @@ namespace tap::osc {
                     ::close(listenSocket_);
                     listenSocket_ = -1;
                 }
-                close(breakPipe_[0]);
-                close(breakPipe_[1]);
+                for (int& fd : breakPipe_) {
+                    if (fd != -1) {
+                        ::close(fd);
+                        fd = -1;
+                    }
+                }
+                if (reserveFd_ != -1) {
+                    ::close(reserveFd_);
+                    reserveFd_ = -1;
+                }
             }
 
             int                       listenSocket_ = -1;
+            int                       reserveFd_    = -1;
             PacketListener*           listener_;
             uint32_t                  maxFrameSize_;
             std::atomic_bool          break_{false};
-            int                       breakPipe_[2];
+            int                       breakPipe_[2] = {-1, -1};
             std::map<int, Connection> connections_;
+            const char*               openError_ = nullptr;
+            BackgroundThread          thread_;
+            const char*               backgroundResult_ = nullptr; // written by thread_, read after Join
         };
 
     } // namespace posix
